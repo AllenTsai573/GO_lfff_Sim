@@ -13,6 +13,8 @@ and stored in key.txt next to this file - keep it private.
 import json
 import os
 import secrets
+import shutil
+import subprocess
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,8 +45,43 @@ def load_key():
 KEY = load_key()
 
 
+FFMPEG = shutil.which("ffmpeg") or (r"C:\ffmpeg\bin\ffmpeg.exe" if os.path.exists(r"C:\ffmpeg\bin\ffmpeg.exe") else None)
+ROTATE = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
+def normalize(path):
+    """Phone videos are stored sideways with a 'rotate me' flag, and are often HEVC/HDR.
+    Re-encode with ffmpeg so the pixels are upright, exactly as the phone shows them."""
+    if not FFMPEG:
+        return None
+    out = path + ".norm.mp4"
+    r = subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", path, "-an", "-vf", "scale=-2:'min(1280,ih)'",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-vsync", "passthrough", out],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(out):
+        print("ffmpeg failed:", r.stderr[-300:])
+        return None
+    return out
+
+
 def analyze(path):
+    norm = normalize(path)
+    try:
+        return _analyze(norm or path, manual_rotate=norm is None)
+    finally:
+        if norm:
+            try:
+                os.remove(norm)
+            except OSError:
+                pass
+
+
+def _analyze(path, manual_rotate):
     cap = cv2.VideoCapture(path)
+    rot = None
+    if manual_rotate:                                    # no ffmpeg: turn the frames ourselves
+        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0)
+        rot = ROTATE.get(int(cap.get(cv2.CAP_PROP_ORIENTATION_META)) % 360)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     every = max(1, -(-total // MAX_SAMPLES))            # keep at most MAX_SAMPLES frames
@@ -54,13 +91,16 @@ def analyze(path):
         ok, fr = cap.read()
         if not ok:
             break
+        t_ms = cap.get(cv2.CAP_PROP_POS_MSEC)            # real timestamp (slow-mo clips are not evenly spaced)
+        if rot is not None:
+            fr = cv2.rotate(fr, rot)
         H, W = fr.shape[:2]
         if i % every == 0:
             r = pose.process(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
             if r.pose_landmarks and r.pose_world_landmarks:
                 lm, wl = r.pose_landmarks.landmark, r.pose_world_landmarks.landmark
                 samples.append({
-                    "t": round(i / fps, 4),
+                    "t": round(t_ms / 1000, 4) if (t_ms > 0 or i == 0) else round(i / fps, 4),
                     "p": {k: [round(lm[j].x * W, 1), round(lm[j].y * H, 1)] for k, j in I.items()},
                     "w": {k: {"x": round(wl[j].x, 4), "y": round(wl[j].y, 4), "z": round(wl[j].z, 4)} for k, j in I.items()},
                 })
