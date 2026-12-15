@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 import mediapipe as mp
+import numpy as np
 
 HOST, PORT = "127.0.0.1", int(os.environ.get("SWING_PORT", 8787))
 MAX_BYTES = 300 * 1024 * 1024
@@ -98,6 +99,118 @@ def track(path, manual_rotate=False):
     cap.release()
     pose.close()
     return {"samples": samples, "W": W, "H": H, "dur": i / fps, "step": every / fps, "fps": fps, "frames": i}
+
+
+# ------------------------------------------------------------------ ball
+def _blobs(fr, amin, amax):
+    hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
+    m = ((hsv[..., 2] > 180) & (hsv[..., 1] < 75)).astype(np.uint8) * 255
+    n, _, st, cen = cv2.connectedComponentsWithStats(m)
+    out = [(float(cen[k][0]), float(cen[k][1]), int(st[k][2]), int(st[k][3]))
+           for k in range(1, n) if amin <= st[k][4] <= amax]
+    return out, m
+
+
+def _body_mask(p, W, H):
+    u = H / 1280
+    m = np.zeros((H, W), np.uint8)
+    pt = lambda k: (int(p[k][0]), int(p[k][1]))
+    for a, b, t in [("ls", "lh", 90), ("rs", "rh", 90), ("ls", "rs", 90), ("lh", "rh", 90), ("lh", "lk", 70), ("rh", "rk", 70),
+                    ("lk", "la", 60), ("rk", "ra", 60), ("ls", "le", 50), ("rs", "re", 50), ("le", "lw", 46), ("re", "rw", 46)]:
+        cv2.line(m, pt(a), pt(b), 255, max(1, int(t * u)))
+    cv2.circle(m, pt("nose"), int(75 * u), 255, -1)
+    cv2.circle(m, ((pt("lw")[0] + pt("rw")[0]) // 2, (pt("lw")[1] + pt("rw")[1]) // 2), int(45 * u), 255, -1)
+    return m
+
+
+def track_ball(item_id, impact_t):
+    """Find the ball that leaves the mat at impact and follow it in the air.
+    Looks only at the frames from 0.5 s before to 0.8 s after impact."""
+    d = item_dir(item_id)
+    pose = read_json(os.path.join(d, "pose.json"))
+    cap = cv2.VideoCapture(os.path.join(d, "video.mp4"))
+    frames, times = [], []
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+        if t > impact_t + 0.8:
+            break
+        if t >= impact_t - 0.5:
+            frames.append(fr)
+            times.append(t)
+    cap.release()
+    if len(frames) < 8:
+        return {"found": False, "why": "no frames around impact"}
+    H, W = frames[0].shape[:2]
+    u = (H / 1280) ** 2
+    S = pose["samples"]
+    pose_at = lambda t: min(S, key=lambda s: abs(s["t"] - t))["p"]
+
+    # 1. the ball on the mat: a round white blob that sits still, then vanishes at impact
+    best = None
+    first, _ = _blobs(frames[0], 25 * u, 700 * u)
+    for b in first:
+        if b[1] < H * 0.45 or not 0.55 <= b[2] / b[3] <= 1.8:
+            continue
+        cur, last, miss = [b[0], b[1]], 0, 0
+        for j in range(1, len(frames)):
+            c = [x for x in _blobs(frames[j], 25 * u, 3000 * u)[0] if abs(x[0] - cur[0]) + abs(x[1] - cur[1]) < 16 * H / 1280]
+            if c:
+                c.sort(key=lambda x: abs(x[0] - cur[0]) + abs(x[1] - cur[1]))
+                cur, last, miss = [c[0][0], c[0][1]], j, 0
+            else:
+                miss += 1
+                if miss > 3:
+                    break
+        if last == len(frames) - 1:
+            continue                                     # still there at the end: not the ball that was hit
+        gap = abs(times[last] - impact_t)
+        if gap < 0.2 and (best is None or gap < best[0]):
+            best = (gap, last, cur)
+    if best is None:
+        return {"found": False, "why": "no ball leaves the mat at impact"}
+    _, last, ball = best
+
+    # 2. in the air: a new bright blob that keeps moving away; try every start and keep the longest path
+    def chain(start_blob, j0):
+        pts = [(times[j0], start_blob[0], start_blob[1])]
+        prev, vel = np.array(start_blob[:2]), np.array(start_blob[:2]) - np.array(ball)
+        for j in range(j0 + 1, len(frames)):
+            pred = prev + vel * 0.75
+            c = [x for x in cands[j] if 2 < np.hypot(x[0] - prev[0], x[1] - prev[1]) < max(40 * H / 1280, 1.3 * np.linalg.norm(vel))]
+            if not c:
+                if j - j0 - len(pts) > 2:
+                    break
+                continue
+            c.sort(key=lambda x: np.hypot(x[0] - pred[0], x[1] - pred[1]))
+            new = np.array(c[0][:2])
+            vel, prev = new - prev, new
+            pts.append((times[j], float(new[0]), float(new[1])))
+        return pts
+
+    cands = {}
+    for j in range(last + 1, len(frames)):
+        blobs, _ = _blobs(frames[j], 5 * u, 700 * u)
+        _, mprev = _blobs(frames[max(0, j - 3)], 5 * u, 700 * u)
+        static = cv2.dilate(mprev, np.ones((13, 13), np.uint8))
+        bm = _body_mask(pose_at(times[j]), W, H)
+        cands[j] = [x for x in blobs if not static[int(x[1]), int(x[0])] and not bm[int(x[1]), int(x[0])]
+                    and x[1] < ball[1] + 8 * H / 1280]
+    flight = []
+    for j0 in range(last + 1, min(last + 4, len(frames))):
+        for b in cands[j0]:
+            if np.hypot(b[0] - ball[0], b[1] - ball[1]) < 0.35 * H:
+                pts = chain(b, j0)
+                if len(pts) > len(flight):
+                    flight = pts
+    out = {"found": True, "ball": [round(ball[0], 1), round(ball[1], 1)], "lostT": round(times[last], 4),
+           "W": W, "H": H, "flight": [{"t": round(t, 4), "x": round(x, 1), "y": round(y, 1)} for t, x, y in flight]}
+    if len(flight) < 3:
+        out["flight"] = []
+        out["why"] = "ball not visible in the air"
+    return out
 
 
 # ------------------------------------------------------------------ library
@@ -268,6 +381,13 @@ class Handler(BaseHTTPRequestHandler):
                 out = run_tracking(item_id)
                 out["meta"] = read_json(os.path.join(item_dir(item_id), "meta.json"), {})
                 return self.reply(200, out)
+            if len(parts) == 2 and parts[0] == "ball":   # POST /ball/<id>?impact=<seconds>
+                if not os.path.exists(os.path.join(item_dir(item_id), "pose.json")):
+                    return self.reply(404, {"error": "not found"})
+                m = re.search(r"[?&]impact=([0-9.]+)", self.path)
+                if not m:
+                    return self.reply(400, {"error": "impact time missing"})
+                return self.reply(200, track_ball(item_id, float(m.group(1))))
             if parts != ["analyze"]:
                 return self.reply(404, {"error": "not found"})
             size = int(self.headers.get("Content-Length") or 0)

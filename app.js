@@ -415,11 +415,31 @@ async function saveMeta(form, summary) {
     await pcFetch(`/item/${currentId}/meta`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ form: keep, summary }) });
   } catch (e) { console.warn("could not save notes", e); }
 }
+// ball + flight path: found on the PC (needs the stored video), drawn by drawOverlay
+async function loadBall() {
+  const note = $("ballNote"), target = data;
+  note.textContent = "";
+  if (!currentId) { note.textContent = "球的彈道需要電腦分析，這次是手機分析所以沒有。"; return; }
+  try {
+    const b = await (await pcFetch(`/ball/${currentId}?impact=${data.samples[metrics.idx.impact].t.toFixed(3)}`, { method: "POST" })).json();
+    if (target !== data) return;
+    data.ball = b;
+    if (!b.found) note.textContent = "找不到被打出去的球（球太小、被擋住，或畫面太亮）。";
+    else if (!b.flight.length) note.textContent = "有找到地墊上的球，但飛出去後在畫面上看不到。";
+    else {
+      const f = b.flight[Math.min(3, b.flight.length - 1)];
+      const deg = (Math.atan2(f.x - b.ball[0], b.ball[1] - f.y) * 180) / Math.PI;
+      note.textContent = `已追到球飛行 ${b.flight.length} 格（紫色線）。畫面上的起飛方向${Math.abs(deg) < 3 ? "接近正上方" : (deg > 0 ? "偏右" : "偏左") + ` ${Math.abs(deg).toFixed(0)}°`}；` +
+        "這是畫面上的角度，相機沒有正對目標線時會有偏差。";
+    }
+  } catch (e) { note.textContent = `彈道分析失敗：${e.message}`; }
+}
 function show(form, mode) {
   metrics = measure(data, form);
   window.__swing = { metrics };
   $("mode").textContent = mode;
   const summary = render(form);
+  loadBall();
   video.currentTime = data.samples[metrics.idx.top].t;
   $("result").scrollIntoView({ behavior: "smooth" });
   return summary;
@@ -473,8 +493,21 @@ function drawOverlay() {
   let lo = 0, hi = S.length - 1;
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (S[m].t <= t) lo = m; else hi = m; }
   const s = Math.abs(S[lo].t - t) <= Math.abs(S[hi].t - t) ? S[lo] : S[hi];
-  if (Math.abs(s.t - t) > 0.25) return;
   const u = data.W / 720;
+  const b = data.ball;
+  if (b && b.found) {
+    ctx.strokeStyle = "#ff5aff"; ctx.lineWidth = 4 * u; ctx.lineJoin = "round";
+    if (t <= b.lostT + 0.02) { ctx.beginPath(); ctx.arc(b.ball[0], b.ball[1], 16 * u, 0, 7); ctx.stroke(); }
+    const seen = b.flight.filter((f) => f.t <= t + 0.02);
+    if (seen.length) {
+      ctx.beginPath(); ctx.moveTo(b.ball[0], b.ball[1]);
+      for (const f of seen) ctx.lineTo(f.x, f.y);
+      ctx.stroke();
+      const last = seen[seen.length - 1];
+      ctx.beginPath(); ctx.arc(last.x, last.y, 12 * u, 0, 7); ctx.stroke();
+    }
+  }
+  if (Math.abs(s.t - t) > 0.25) return;
   ctx.lineCap = "round";
   for (const [a, b] of BONES) {
     ctx.strokeStyle = a[0] !== b[0] ? "#fff" : a[0] === "l" ? "#00c8ff" : "#ff8c00";
