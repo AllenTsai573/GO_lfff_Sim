@@ -15,7 +15,7 @@ const BONES = [["ls", "rs"], ["lh", "rh"], ["ls", "lh"], ["rs", "rh"], ["ls", "l
 const CLUBS = [["driver", "一號木桿", 10.5], ["3w", "3 號木桿", 15], ["5w", "5 號木桿", 18], ["hybrid", "混合桿", 22],
   ["4i", "4 號鐵", 21], ["5i", "5 號鐵", 24], ["6i", "6 號鐵", 27], ["7i", "7 號鐵", 31], ["8i", "8 號鐵", 35],
   ["9i", "9 號鐵", 39], ["pw", "PW", 44], ["aw", "AW / GW", 50], ["sw", "SW", 56]];
-const FIELDS = ["view", "hand", "club", "loft", "height", "player", "gstHead", "gstBall", "gstDist", "gstMeet", "pcUrl", "pcKey"];
+const FIELDS = ["view", "hand", "club", "loft", "height", "player", "sex", "gstHead", "gstBall", "gstDist", "gstMeet", "pcUrl", "pcKey"];
 
 $("club").innerHTML = CLUBS.map(([v, n]) => `<option value="${v}">${n}</option>`).join("");
 $("club").value = "7i";
@@ -345,6 +345,13 @@ function powerRows(m, form) {
 
 // Carry and roll fitted to 58 Trackman shots (4–PW irons, ball speed 38–58 m/s) from this project.
 // carry_yd = 4.25*ballSpeed - 0.60*loft - 35.3 (fit error about 2–3 yd on that data); roll_yd = 32.4 - 0.72*loft
+// Tour averages published by Trackman (PGA Tour / LPGA Tour): carry in yards, and club head speed in m/s where given.
+const TOUR = {
+  m: { name: "男子巡迴賽（PGA）", carry: { driver: 275, "3w": 243, "5w": 230, hybrid: 225, "4i": 203, "5i": 194, "6i": 183, "7i": 172, "8i": 160, "9i": 148, pw: 136 },
+    head: { driver: 50.5, "7i": 40.2, pw: 37.1 } },
+  f: { name: "女子巡迴賽（LPGA）", carry: { driver: 218, "3w": 195, "5w": 185, "4i": 169, "5i": 161, "6i": 152, "7i": 141, "8i": 130, "9i": 119, pw: 107 },
+    head: { driver: 42.0, "7i": 34.0, pw: 31.3 } },
+};
 const SMASH = { "4i": 1.34, "5i": 1.37, "6i": 1.31, "7i": 1.31, "8i": 1.24, "9i": 1.22, pw: 1.17 };
 function distance(form) {
   const head = Number(form.gstHead), gstDist = Number(form.gstDist), meet = Number(form.gstMeet);
@@ -375,6 +382,12 @@ function distance(form) {
     notes.push("彈道圖的起飛角、落地角和最高點是依桿面角度套用典型值畫的示意，不是量到的。");
   } else if (ball) {
     notes.push("木桿、混合桿與挖起桿還沒有校正資料，暫時只顯示 GST-8 的數字。");
+  }
+  const tour = TOUR[form.sex];
+  if (tour && tour.carry[form.club] && (ball || head || gstDist)) {
+    rows.push([`${tour.name}平均 Carry`, `${tour.carry[form.club]} yd`]);
+    if (tour.head[form.club]) rows.push([`${tour.name}平均桿頭速度`, `${tour.head[form.club]} m/s`]);
+    notes.push("巡迴賽平均是 Trackman 公布的數字，給你當對照，不是業餘球友的標準。");
   }
   return { rows, notes, traj };
 }
