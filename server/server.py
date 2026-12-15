@@ -150,13 +150,15 @@ def track_ball(item_id, impact_t):
 
     # 1. the ball on the mat: a round white blob that sits still, then vanishes at impact
     best = None
+    p0 = pose_at(times[0])
+    feet_y = min(p0["la"][1], p0["ra"][1])
     first, _ = _blobs(frames[0], 25 * u, 700 * u)
     for b in first:
         if b[1] < H * 0.45 or not 0.55 <= b[2] / b[3] <= 1.8:
             continue
         cur, last, miss = [b[0], b[1]], 0, 0
         for j in range(1, len(frames)):
-            c = [x for x in _blobs(frames[j], 25 * u, 3000 * u)[0] if abs(x[0] - cur[0]) + abs(x[1] - cur[1]) < 16 * H / 1280]
+            c = [x for x in _blobs(frames[j], 25 * u, 3000 * u)[0] if abs(x[0] - cur[0]) + abs(x[1] - cur[1]) < (7 + 3 * miss) * H / 1280]   # at rest: barely moves
             if c:
                 c.sort(key=lambda x: abs(x[0] - cur[0]) + abs(x[1] - cur[1]))
                 cur, last, miss = [c[0][0], c[0][1]], j, 0
@@ -167,26 +169,40 @@ def track_ball(item_id, impact_t):
         if last == len(frames) - 1:
             continue                                     # still there at the end: not the ball that was hit
         gap = abs(times[last] - impact_t)
-        if gap < 0.2 and (best is None or gap < best[0]):
-            best = (gap, last, cur)
+        if gap >= 0.2 or abs(cur[0] - b[0]) + abs(cur[1] - b[1]) > 40 * H / 1280:
+            continue                                     # wrong moment, or it drifted: not a ball at rest
+        # range balls lying far out also blink off when the body or club passes in front of them:
+        # the real one lies at the player's feet (not higher up the picture) and is round
+        score = gap + 2.0 * max(0.0, feet_y - b[1]) / H + 0.05 * abs(np.log(b[2] / b[3]))
+        if best is None or score < best[0]:
+            best = (score, last, cur)
     if best is None:
         return {"found": False, "why": "no ball leaves the mat at impact"}
     _, last, ball = best
 
     # 2. in the air: a new bright blob that keeps moving away; try every start and keep the longest path
     def chain(start_blob, j0):
+        # speeds are in pixels per second: phone video does not always have evenly spaced frames
         pts = [(times[j0], start_blob[0], start_blob[1])]
-        prev, vel = np.array(start_blob[:2]), np.array(start_blob[:2]) - np.array(ball)
+        prev, tp = np.array(start_blob[:2]), times[j0]
+        vel = (prev - np.array(ball)) / max(times[j0] - times[last], 1e-3)
+        miss = 0
         for j in range(j0 + 1, len(frames)):
-            pred = prev + vel * 0.75
-            c = [x for x in cands[j] if 2 < np.hypot(x[0] - prev[0], x[1] - prev[1]) < max(40 * H / 1280, 1.3 * np.linalg.norm(vel))]
+            dt = times[j] - tp
+            if dt <= 0:
+                continue
+            sp = np.linalg.norm(vel) * dt
+            pred = prev + vel * dt * 0.85
+            c = [x for x in cands[j] if max(2.0, 0.25 * sp) < np.hypot(x[0] - prev[0], x[1] - prev[1]) < max(30 * H / 1280, 1.5 * sp)
+                 and np.hypot(x[0] - pred[0], x[1] - pred[1]) < max(25 * H / 1280, 0.6 * sp)]
             if not c:
-                if j - j0 - len(pts) > 2:
+                miss += 1
+                if miss > 4:
                     break
                 continue
             c.sort(key=lambda x: np.hypot(x[0] - pred[0], x[1] - pred[1]))
             new = np.array(c[0][:2])
-            vel, prev = new - prev, new
+            vel, prev, tp, miss = (new - prev) / dt, new, times[j], 0
             pts.append((times[j], float(new[0]), float(new[1])))
         return pts
 
@@ -199,9 +215,9 @@ def track_ball(item_id, impact_t):
         cands[j] = [x for x in blobs if not static[int(x[1]), int(x[0])] and not bm[int(x[1]), int(x[0])]
                     and x[1] < ball[1] + 8 * H / 1280]
     flight = []
-    for j0 in range(last + 1, min(last + 4, len(frames))):
+    for j0 in range(last + 1, min(last + 10, len(frames))):   # the first frames are often a faint streak over the ground
         for b in cands[j0]:
-            if np.hypot(b[0] - ball[0], b[1] - ball[1]) < 0.35 * H:
+            if 12 * H / 1280 < np.hypot(b[0] - ball[0], b[1] - ball[1]) < 0.6 * H:
                 pts = chain(b, j0)
                 if len(pts) > len(flight):
                     flight = pts
