@@ -57,6 +57,11 @@ th { color: var(--mute); font-weight: 500; font-size: 12px; }
 td.num, th.num { text-align: right; white-space: nowrap; }
 .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; background: #555; }
 .dot.g { background: var(--green); } .dot.y { background: var(--yellow); } .dot.r { background: var(--red); }
+.hist { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; padding: 12px 10px;
+  margin-top: 8px; background: #0f1015; border: 1px solid var(--line); border-radius: 10px; color: var(--text);
+  font: inherit; text-align: left; cursor: pointer; }
+.hist small { display: block; color: var(--mute); font-size: 12px; }
+.hist .tag { white-space: nowrap; font-size: 13px; color: var(--mute); }
 #strong { padding-left: 20px; margin: 0; }
 #fix b { font-size: 18px; }
 #fix ol { padding-left: 20px; }

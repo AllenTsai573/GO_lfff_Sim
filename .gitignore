@@ -3,3 +3,5 @@ sample.mp4
 server/key.txt
 server/uploads/
 __pycache__/
+server/library/
+server/test_library/

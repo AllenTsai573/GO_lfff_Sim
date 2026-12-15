@@ -89,6 +89,12 @@
     <p id="error" class="error" hidden></p>
   </section>
 
+  <section id="history" class="card" hidden>
+    <h2>歷史紀錄</h2>
+    <p class="hint">存在你的電腦上，點一下就能重看，不用再上傳。</p>
+    <div id="historyList"></div>
+  </section>
+
   <!-- 3. result -->
   <section id="result" hidden>
     <div class="card">
@@ -106,6 +112,10 @@
         <button class="btn small" id="play">播放</button>
         <button class="btn small" id="slow">慢放</button>
       </div>
+      <div class="btnrow" id="itemActions" hidden>
+        <button class="btn small" id="redo">重新分析</button>
+        <button class="btn small" id="del">刪除這筆紀錄</button>
+      </div>
     </div>
 
     <div class="card">
@@ -121,9 +131,16 @@
       <div id="fix"></div>
     </div>
 
+    <div class="card">
+      <h3>發力</h3>
+      <table id="powerTable"></table>
+      <p class="hint" id="powerNote"></p>
+    </div>
+
     <div class="card" id="gstCard" hidden>
-      <h3>GST-8 數據</h3>
+      <h3>距離估算</h3>
       <table id="gstTable"></table>
+      <p class="hint" id="distNote"></p>
     </div>
 
     <div class="card">

@@ -31,8 +31,9 @@ for (const f of FIELDS) $(f).addEventListener("change", save);
 
 // ---------------------------------------------------------------- video pick
 const video = $("video");
-let fileUrl = null, fileBlob = null;
+let fileUrl = null, fileBlob = null, currentId = null;   // currentId: this swing's id in the PC library
 function setVideo(url, name, blob = null) {
+  currentId = null;
   if (fileUrl) URL.revokeObjectURL(fileUrl);
   fileUrl = url;
   fileBlob = blob;
@@ -110,11 +111,26 @@ $("pcTest").addEventListener("click", async () => {
   try { await pcHealth(); $("pcStatus").textContent = "已連上電腦。"; }
   catch (e) { $("pcStatus").textContent = `連不上：${e.message === "Failed to fetch" ? "電腦沒開或網址不對" : e.message}`; }
 });
+async function pcFetch(path, opts = {}) {
+  const r = await fetch(pcBase() + path, { ...opts, headers: { "X-Key": $("pcKey").value.trim(), ...(opts.headers || {}) } });
+  if (!r.ok) { const e = new Error(`電腦回應 ${r.status}`); e.status = r.status; throw e; }
+  return r;
+}
+async function fingerprint(blob) {          // same video -> same id, so it is never uploaded twice
+  const buf = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  return [...new Uint8Array(buf)].slice(0, 8).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 async function analyzeOnPc() {
   progress(0, "連線到電腦…");
   try { await pcHealth(); } catch (e) { throw new Error(e.message === "Failed to fetch" ? "連不上電腦" : e.message); }
   const blob = fileBlob || await (await fetch(video.currentSrc)).blob();
   if (video.readyState < 1) await once(video, "loadedmetadata");
+  try {
+    progress(0.05, "檢查是否分析過…");
+    const hit = await (await pcFetch(`/item/${await fingerprint(blob)}`)).json();
+    hit.cached = true;
+    return hit;
+  } catch (e) { if (e.status && e.status !== 404) throw e; }
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
     x.open("POST", `${pcBase()}/analyze`);
@@ -206,6 +222,17 @@ function measure({ samples: S }, form) {
     return Math.abs(seq[top] - base);
   };
   const bs = S[top].t - S[take].t, ds = S[impact].t - S[top].t;
+
+  // power: when do hips, shoulders and hands reach top speed in the downswing?
+  const rotSeq = (a, b) => unwrapDeg(S.map((s) => (Math.atan2(s.w[b].z - s.w[a].z, s.w[b].x - s.w[a].x) * 180) / Math.PI));
+  const hipSeq = rotSeq("lh", "rh"), shSeq = rotSeq("ls", "rs");
+  const rate = (seq, i) => { const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1); return Math.abs(seq[b] - seq[a]) / (S[b].t - S[a].t); };
+  const end = Math.min(n - 1, impact + 1);
+  const peakAt = (f) => { let bi = top, bv = -1; for (let i = top; i <= end; i++) { const v = f(i); if (v > bv) { bv = v; bi = i; } } return { i: bi, v: bv }; };
+  const pHip = peakAt((i) => rate(hipSeq, i)), pSh = peakAt((i) => rate(shSeq, i)), pHand = peakAt((i) => sp[i]);
+  const before = (i) => S[impact].t - S[i].t;                       // seconds before impact
+  const baseTurn = (seq) => mean(seq.slice(a0, Math.max(a0 + 1, take)));
+  const xFactor = Math.abs((shSeq[top] - baseTurn(shSeq)) - (hipSeq[top] - baseTurn(hipSeq)));
   const headUp = (i) => (-(rel(S[i]) - nose0) / bodyPx) * 100;    // % of height, + = up
   return {
     idx: { address: Math.max(0, take - 1), top, impact }, bodyPx,
@@ -215,6 +242,8 @@ function measure({ samples: S }, form) {
     headTop: headUp(top), headImpact: headUp(impact),
     shoulderTurn: turn("ls", "rs"), hipTurn: turn("lh", "rh"),
     backswing: bs, downswing: ds, tempo: bs / ds,
+    xFactor, seq: { hip: before(pHip.i), shoulder: before(pSh.i), hand: before(pHand.i) },
+    handPeak: pHand.v, frameGap: (S[impact].t - S[top].t) / Math.max(1, impact - top),
   };
 }
 
@@ -285,6 +314,52 @@ const FIX = {
 };
 const FIX_ORDER = ["tempo", "spineKeep", "shoulder", "headImpact", "hip", "headTop", "trailKnee", "spineAddr", "downswing", "backswing"];
 
+// ---------------------------------------------------------------- power + distance
+function powerRows(m, form) {
+  const { hip, shoulder, hand } = m.seq, tol = m.frameGap * 0.6;
+  const parts = [["髖", hip], ["肩", shoulder], ["手", hand]].sort((a, b) => b[1] - a[1]);
+  const order = parts.map((p) => p[0]).join(" → ");
+  const good = hip >= shoulder - tol && shoulder >= hand - tol;
+  const half = hip >= hand - tol;
+  const c = good ? "g" : half ? "y" : "r";
+  const rows = [
+    { name: "發力順序", you: order, pro: "髖 → 肩 → 手", c },
+    { name: "上下半身扭轉差（頂點）", you: `約 ${m.xFactor.toFixed(0)}°`, pro: "約 45–50°", c: band(m.xFactor, [35, 60], [25, 70]) },
+  ];
+  if (form.height) rows.push({ name: "雙手最高速度", you: `約 ${(m.handPeak * Number(form.height) / 100).toFixed(1)} m/s`, pro: "—", c: "n" });
+  const note = (good ? "下半身先啟動，再帶動肩膀和手，力量有照順序傳上來。"
+    : half ? "髖部有先動，但肩膀和手的順序不夠清楚。"
+    : "手或肩膀比髖部先加速，力量是用上半身硬打出來的。試著由下半身先啟動下桿。")
+    + ` 影片每格間隔 ${(m.frameGap * 1000).toFixed(0)} 毫秒，順序只能看個大概；用 60 fps 以上拍會準很多。`;
+  return { rows, note };
+}
+
+// Carry and roll fitted to 58 Trackman shots (4–PW irons, ball speed 38–58 m/s) from this project.
+// carry_yd = 4.25*ballSpeed - 0.60*loft - 35.3 (fit error about 2–3 yd on that data); roll_yd = 32.4 - 0.72*loft
+const SMASH = { "4i": 1.34, "5i": 1.37, "6i": 1.31, "7i": 1.31, "8i": 1.24, "9i": 1.22, pw: 1.17 };
+function distance(form) {
+  const head = Number(form.gstHead), gstDist = Number(form.gstDist), meet = Number(form.gstMeet);
+  let ball = Number(form.gstBall), guessed = false;
+  const rows = [], notes = [];
+  if (head) rows.push(["桿頭速度（GST-8）", `${head} m/s`]);
+  if (!ball && head && (meet || SMASH[form.club])) { ball = head * (meet || SMASH[form.club]); guessed = true; }
+  if (ball) rows.push([guessed ? "球速（由桿頭速度推算）" : "球速（GST-8）", `${ball.toFixed(1)} m/s`]);
+  if (meet) rows.push(["擊球效率（GST-8）", meet]);
+  if (gstDist) rows.push(["GST-8 推定距離", `${gstDist} yd`]);
+  if (ball && SMASH[form.club]) {
+    const loft = Number(form.loft) || CLUBS.find((c) => c[0] === form.club)[2];
+    const carry = 4.25 * ball - 0.6 * loft - 35.3, roll = Math.max(1, 32.4 - 0.72 * loft);
+    rows.push(["估計 Carry", `${carry.toFixed(0)} yd`], ["估計滾動", `${roll.toFixed(0)} yd`], ["估計 Total", `${(carry + roll).toFixed(0)} yd`]);
+    notes.push(`用球速 ${ball.toFixed(1)} m/s 和桿面角度 ${loft}° 估算，模型以 58 筆 Trackman 鐵桿數據校正。`);
+    if (ball < 38 || ball > 58) notes.push("這個球速超出校正資料的範圍（38–58 m/s），估計值較不可靠。");
+    if (guessed) notes.push("沒有填球速，是用桿頭速度推算的，誤差較大。");
+    notes.push("滾動距離會隨場地軟硬變化，這裡是 Trackman 預設條件下的值。");
+  } else if (ball) {
+    notes.push("木桿、混合桿與挖起桿還沒有校正資料，暫時只顯示 GST-8 的數字。");
+  }
+  return { rows, notes };
+}
+
 // ---------------------------------------------------------------- render
 let data = null, metrics = null;
 function render(form) {
@@ -304,11 +379,88 @@ function render(form) {
     $("fix").innerHTML = `<b>${title}</b><p>${why}</p><p class="hint">下週練習</p><ol>${drills.map((d) => `<li>${d}</li>`).join("")}</ol>`;
   } else $("fix").innerHTML = "<p>所有項目都達標，維持現在的練習。</p>";
 
-  const g = [["桿頭速度", form.gstHead, "m/s"], ["球速", form.gstBall, "m/s"], ["推定飛行距離", form.gstDist, "yd"], ["擊球效率", form.gstMeet, ""]].filter((x) => x[1]);
-  $("gstCard").hidden = !g.length;
-  $("gstTable").innerHTML = g.map(([n, v, u]) => `<tr><td>${n}</td><td class="num">${v} ${u}</td></tr>`).join("");
+  const pw = powerRows(metrics, form);
+  $("powerTable").innerHTML = `<tr><th>項目</th><th class="num">你</th><th class="num">職業</th></tr>` +
+    pw.rows.map((r) => `<tr><td><span class="dot ${r.c}"></span>${r.name}</td><td class="num">${r.you}</td><td class="num">${r.pro}</td></tr>`).join("");
+  $("powerNote").textContent = pw.note;
+
+  const dist = distance(form);
+  $("gstCard").hidden = !dist.rows.length;
+  $("gstTable").innerHTML = dist.rows.map(([n, v]) => `<tr><td>${n}</td><td class="num">${v}</td></tr>`).join("");
+  $("distNote").textContent = dist.notes.join(" ");
+  $("itemActions").hidden = !currentId;
   $("result").hidden = false;
+  return { tempo: metrics.tempo, g: cnt.g, y: cnt.y, r: cnt.r };
 }
+
+// ---------------------------------------------------------------- history (kept on the PC)
+const clubName = (v) => (CLUBS.find((c) => c[0] === v) || [0, v || ""])[1];
+async function loadHistory() {
+  if (!pcBase()) { $("history").hidden = true; return; }
+  try {
+    const { items } = await (await pcFetch("/library")).json();
+    $("history").hidden = !items.length;
+    $("historyList").innerHTML = items.map((it) => {
+      const f = it.form || {}, s = it.summary;
+      return `<button class="hist" data-id="${it.id}"><span>${clubName(f.club)}${f.player ? " · " + escapeHtml(f.player) : ""}<small>${it.created}</small></span>` +
+        `<span class="tag">${s ? `節奏 ${Number(s.tempo).toFixed(1)}:1 · ${s.g} 綠 ${s.y} 黃 ${s.r} 紅` : "尚無摘要"}</span></button>`;
+    }).join("");
+  } catch { $("history").hidden = true; }
+}
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+async function saveMeta(form, summary) {
+  if (!currentId) return;
+  const keep = {}; for (const f of FIELDS) if (!f.startsWith("pc")) keep[f] = form[f];
+  try {
+    await pcFetch(`/item/${currentId}/meta`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ form: keep, summary }) });
+  } catch (e) { console.warn("could not save notes", e); }
+}
+function show(form, mode) {
+  metrics = measure(data, form);
+  window.__swing = { metrics };
+  $("mode").textContent = mode;
+  const summary = render(form);
+  video.currentTime = data.samples[metrics.idx.top].t;
+  $("result").scrollIntoView({ behavior: "smooth" });
+  return summary;
+}
+async function openItem(id) {
+  $("error").hidden = true;
+  try {
+    const item = await (await pcFetch(`/item/${id}`)).json();
+    const blob = await (await pcFetch(`/video/${id}`)).blob();
+    setVideo(URL.createObjectURL(blob), `${item.meta.created} 的紀錄`, blob);
+    fileBlob = null;                                   // this is the PC's copy, not a new upload
+    await once(video, "loadedmetadata");
+    const saved = item.meta.form || {};
+    for (const f of FIELDS) if (!f.startsWith("pc") && saved[f] !== undefined) $(f).value = saved[f];
+    syncLoft();
+    data = item; currentId = id;
+    show(formData(), `歷史紀錄（${item.meta.created}）`);
+  } catch (e) {
+    $("error").textContent = `打不開這筆紀錄：${e.message}`; $("error").hidden = false;
+  }
+}
+$("historyList").addEventListener("click", (e) => { const b = e.target.closest("[data-id]"); if (b) openItem(b.dataset.id); });
+$("redo").addEventListener("click", async () => {
+  if (!currentId) return;
+  $("redo").disabled = true; $("redo").textContent = "分析中…";
+  try {
+    data = await (await pcFetch(`/reanalyze/${currentId}`, { method: "POST" })).json();
+    const form = formData();
+    await saveMeta(form, show(form, `已重新分析（${data.samples.length} 格，${data.seconds} 秒）`));
+    loadHistory();
+  } catch (e) { $("error").textContent = `重新分析失敗：${e.message}`; $("error").hidden = false; }
+  $("redo").disabled = false; $("redo").textContent = "重新分析";
+});
+$("del").addEventListener("click", async () => {
+  if (!currentId || !confirm("要從電腦上刪除這筆紀錄和影片嗎？刪除後無法復原。")) return;
+  try { await pcFetch(`/item/${currentId}`, { method: "DELETE" }); currentId = null; $("result").hidden = true; loadHistory(); }
+  catch (e) { $("error").textContent = `刪除失敗：${e.message}`; $("error").hidden = false; }
+});
+$("pcUrl").addEventListener("change", loadHistory);
+$("pcKey").addEventListener("change", loadHistory);
+loadHistory();
 
 // skeleton overlay following the video
 const cv = $("overlay"), ctx = cv.getContext("2d");
@@ -353,27 +505,26 @@ $("slow").addEventListener("click", () => {
 
 // ---------------------------------------------------------------- run
 $("go").addEventListener("click", async () => {
+  if (currentId && !fileBlob) { $("redo").click(); return; }     // a swing opened from history
   const form = formData();
   $("error").hidden = true; $("progress").hidden = false; $("go").disabled = true;
   try {
-    let mode = "在這支手機上分析";
+    let mode = "在這支手機上分析（沒有存入歷史紀錄）";
+    currentId = null;
     if (pcBase()) {
       try {
         data = await analyzeOnPc();
-        mode = `由電腦分析（${data.samples.length} 格，${data.seconds} 秒）`;
+        currentId = data.id || null;
+        mode = data.cached ? "這支影片之前分析過，直接讀取電腦上的紀錄"
+          : `由電腦分析（${data.samples.length} 格，${data.seconds} 秒）`;
       } catch (e) {
         console.warn("PC analysis failed, falling back", e);
         mode = `電腦分析失敗（${e.message}），已改用手機分析`;
         data = await analyzeVideo();
       }
     } else data = await analyzeVideo();
-    $("mode").textContent = mode;
-    window.__data = data;
-    metrics = measure(data, form);
-    window.__swing = { metrics, frames: Object.fromEntries(Object.entries(metrics.idx).map(([k, i]) => [k, data.samples[i].t])) };
-    render(form);
-    video.currentTime = data.samples[metrics.idx.top].t;
-    $("result").scrollIntoView({ behavior: "smooth" });
+    await saveMeta(form, show(form, mode));
+    loadHistory();
   } catch (e) {
     console.error(e);
     $("error").textContent = e.message || String(e);
