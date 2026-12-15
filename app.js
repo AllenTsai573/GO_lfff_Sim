@@ -341,6 +341,7 @@ function distance(form) {
   const head = Number(form.gstHead), gstDist = Number(form.gstDist), meet = Number(form.gstMeet);
   let ball = Number(form.gstBall), guessed = false;
   const rows = [], notes = [];
+  let traj = null;
   if (head) rows.push(["桿頭速度（GST-8）", `${head} m/s`]);
   if (!ball && head && (meet || SMASH[form.club])) { ball = head * (meet || SMASH[form.club]); guessed = true; }
   if (ball) rows.push([guessed ? "球速（由桿頭速度推算）" : "球速（GST-8）", `${ball.toFixed(1)} m/s`]);
@@ -354,14 +355,39 @@ function distance(form) {
     if (ball < 38 || ball > 58) notes.push("這個球速超出校正資料的範圍（38–58 m/s），估計值較不可靠。");
     if (guessed) notes.push("沒有填球速，是用桿頭速度推算的，誤差較大。");
     notes.push("滾動距離會隨場地軟硬變化，這裡是 Trackman 預設條件下的值。");
+    // shape of the flight seen from the side: launch and landing angle follow the loft in the same Trackman data
+    // (launch about 0.62 x loft, landing about 34 + 0.38 x loft; only 19 of the shots had these, so this is a sketch)
+    const la = 0.62 * loft, ld = 34 + 0.38 * loft;
+    const ta = Math.tan((la * Math.PI) / 180), tb = Math.tan((ld * Math.PI) / 180);
+    const px = (carry * tb) / (ta + tb);                     // the peak sits past the middle: steeper coming down
+    const apex = carry * (0.14 + 0.002 * loft);              // height is about 20% of carry (7i) to 23% (PW) in that data
+    traj = { carry, total: carry + roll, px, py: apex / 0.75, apex, la, ld };
+    rows.push(["估計最高點", `約 ${traj.apex.toFixed(0)} yd`]);
+    notes.push("彈道圖的起飛角、落地角和最高點是依桿面角度套用典型值畫的示意，不是量到的。");
   } else if (ball) {
     notes.push("木桿、混合桿與挖起桿還沒有校正資料，暫時只顯示 GST-8 的數字。");
   }
-  return { rows, notes };
+  return { rows, notes, traj };
+}
+// side view of the predicted flight: carry, highest point, roll
+function trajSvg(tr) {
+  const W = 340, H = 150, L = 14, B = H - 26, sx = (W - 2 * L) / (tr.total * 1.02), sy = Math.min(sx, (B - 22) / tr.apex);
+  const X = (x) => (L + x * sx).toFixed(1), Y = (y) => (B - y * sy).toFixed(1);
+  const ax = tr.px + (tr.carry / 2 - tr.px) * 0.25;         // the curve peaks a little toward the middle of the two
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="預測彈道側面圖">
+    <line x1="${L}" y1="${B}" x2="${W - L}" y2="${B}" stroke="#4a5" stroke-width="2"/>
+    <path d="M ${X(0)} ${Y(0)} C ${X(tr.px)} ${Y(tr.py)} ${X(tr.px)} ${Y(tr.py)} ${X(tr.carry)} ${Y(0)}" fill="none" stroke="#ff5aff" stroke-width="3"/>
+    <line x1="${X(tr.carry)}" y1="${B}" x2="${X(tr.total)}" y2="${B}" stroke="#ff5aff" stroke-width="3" stroke-dasharray="5 5"/>
+    <circle cx="${X(0)}" cy="${B}" r="4" fill="#fff"/><circle cx="${X(tr.carry)}" cy="${B}" r="4" fill="#ff5aff"/><circle cx="${X(tr.total)}" cy="${B}" r="4" fill="#ffd600"/>
+    <g fill="#ddd" font-size="11" text-anchor="middle">
+      <text x="${X(ax)}" y="${(B - tr.apex * sy - 7).toFixed(1)}">最高 約${tr.apex.toFixed(0)} yd</text>
+      <text x="${X(tr.carry)}" y="${B + 16}" text-anchor="end">Carry ${tr.carry.toFixed(0)}</text>
+      <text x="${X(tr.total)}" y="${B + 16}" text-anchor="end" fill="#ffd600" dx="2" dy="-22">Total ${tr.total.toFixed(0)} yd</text>
+    </g></svg>`;
 }
 
 // ---------------------------------------------------------------- render
-let data = null, metrics = null;
+let data = null, metrics = null, segEnd = 0;
 function render(form) {
   const rows = buildRows(metrics, form);
   const cnt = { g: 0, y: 0, r: 0 };
@@ -388,6 +414,7 @@ function render(form) {
   $("gstCard").hidden = !dist.rows.length;
   $("gstTable").innerHTML = dist.rows.map(([n, v]) => `<tr><td>${n}</td><td class="num">${v}</td></tr>`).join("");
   $("distNote").textContent = dist.notes.join(" ");
+  $("traj").innerHTML = dist.traj ? trajSvg(dist.traj) : "";
   $("itemActions").hidden = !currentId;
   $("result").hidden = false;
   return { tempo: metrics.tempo, g: cnt.g, y: cnt.y, r: cnt.r };
@@ -415,6 +442,27 @@ async function saveMeta(form, summary) {
     await pcFetch(`/item/${currentId}/meta`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ form: keep, summary }) });
   } catch (e) { console.warn("could not save notes", e); }
 }
+// Where the ball goes after we lose sight of it, on the picture. A ball flying away slows down on screen
+// toward a point; fit that slow-down (speed proportional to the distance left) and a straight line for the side drift.
+function predictFlight(b) {
+  const F = b.flight;
+  if (F.length < 5) return null;
+  let n = 0, sy = 0, sv = 0, syy = 0, syv = 0;
+  for (let i = 0; i + 2 < F.length; i++) {                 // two frames apart: less jitter in the speed
+    const dt = F[i + 2].t - F[i].t, v = (F[i + 2].y - F[i].y) / dt, y = F[i + 1].y;
+    n++; sy += y; sv += v; syy += y * y; syv += y * v;
+  }
+  const c = (n * syv - sy * sv) / (n * syy - sy * sy), a = (sv - c * sy) / n;
+  const k = -c, yInf = -a / c, last = F[F.length - 1];
+  if (!(k > 0.3 && k < 20) || !(yInf < last.y) || last.y - yInf > 0.5 * b.H) return null;
+  let m = 0, sx = 0, sxy = 0, s1 = 0, s2 = 0;               // x as a straight line of y
+  for (const f of F) { m++; sx += f.x; s1 += f.y; s2 += f.y * f.y; sxy += f.x * f.y; }
+  const slope = (m * sxy - sx * s1) / (m * s2 - s1 * s1);
+  return {
+    span: 1.5,
+    at: (t) => { const y = yInf + (last.y - yInf) * Math.exp(-k * (t - last.t)); return [last.x + slope * (y - last.y), y]; },
+  };
+}
 // ball + flight path: found on the PC (needs the stored video), drawn by drawOverlay
 async function loadBall() {
   const note = $("ballNote"), target = data;
@@ -431,6 +479,8 @@ async function loadBall() {
       const deg = (Math.atan2(f.x - b.ball[0], b.ball[1] - f.y) * 180) / Math.PI;
       note.textContent = `已追到球飛行 ${b.flight.length} 格（紫色線）。畫面上的起飛方向${Math.abs(deg) < 3 ? "接近正上方" : (deg > 0 ? "偏右" : "偏左") + ` ${Math.abs(deg).toFixed(0)}°`}；` +
         "這是畫面上的角度，相機沒有正對目標線時會有偏差。";
+      b.predict = predictFlight(b);
+      if (b.predict) note.textContent += "虛線是依已追到的趨勢往後推的預測，只到球爬升的那一段；完整的落點請看下面的彈道圖。";
     }
   } catch (e) { note.textContent = `彈道分析失敗：${e.message}`; }
 }
@@ -490,6 +540,7 @@ function drawOverlay() {
   if (cv.width !== data.W) { cv.width = data.W; cv.height = data.H; }
   ctx.clearRect(0, 0, cv.width, cv.height);
   const t = video.currentTime, S = data.samples;
+  if (segEnd && t >= segEnd) { video.pause(); segEnd = 0; }
   let lo = 0, hi = S.length - 1;
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (S[m].t <= t) lo = m; else hi = m; }
   const s = Math.abs(S[lo].t - t) <= Math.abs(S[hi].t - t) ? S[lo] : S[hi];
@@ -505,6 +556,13 @@ function drawOverlay() {
       ctx.stroke();
       const last = seen[seen.length - 1];
       ctx.beginPath(); ctx.arc(last.x, last.y, 12 * u, 0, 7); ctx.stroke();
+      const pr = b.predict;
+      if (pr && seen.length === b.flight.length && t > last.t) {     // dashed: where the trend says it goes next
+        ctx.setLineDash([14 * u, 12 * u]); ctx.lineWidth = 3 * u;
+        ctx.beginPath(); ctx.moveTo(last.x, last.y);
+        for (let q = last.t + 0.03; q <= Math.min(t, last.t + pr.span); q += 0.03) ctx.lineTo(...pr.at(q));
+        ctx.stroke(); ctx.setLineDash([]);
+      }
     }
   }
   if (Math.abs(s.t - t) > 0.25) return;
@@ -526,15 +584,20 @@ function drawOverlay() {
 requestAnimationFrame(drawOverlay);
 
 document.querySelectorAll("[data-key]").forEach((b) => b.addEventListener("click", () => {
-  video.pause();
+  video.pause(); segEnd = 0;
   video.currentTime = data.samples[metrics.idx[b.dataset.key]].t;
 }));
-$("play").addEventListener("click", () => { video.playbackRate = 1; video.currentTime = 0; video.play(); });
-$("slow").addEventListener("click", () => {
-  video.playbackRate = 0.25;
-  video.currentTime = Math.max(0, data.samples[metrics.idx.address].t - 0.3);
+// play only the swing: from just before the takeaway to a bit after impact (no walking in and out)
+function playSwing(rate) {
+  const S = data.samples, end = S[S.length - 1].t;
+  video.playbackRate = rate;
+  video.currentTime = Math.max(0, S[metrics.idx.address].t - 0.7);
+  segEnd = Math.min(end, S[metrics.idx.impact].t + 1.6);
   video.play();
-});
+}
+video.addEventListener("timeupdate", () => { if (segEnd && video.currentTime >= segEnd) { video.pause(); segEnd = 0; } });
+$("play").addEventListener("click", () => playSwing(1));
+$("slow").addEventListener("click", () => playSwing(0.25));
 
 // ---------------------------------------------------------------- run
 $("go").addEventListener("click", async () => {
