@@ -57,6 +57,15 @@
         <label>擊球效率<input id="gstMeet" type="number" inputmode="decimal" step="0.01" placeholder="例：1.35"></label>
       </div>
     </details>
+
+    <details id="pc">
+      <summary>電腦分析（選填）</summary>
+      <p class="hint">填了就把影片傳到你的電腦分析；連不上時會自動改用手機分析。</p>
+      <label>電腦的網址<input id="pcUrl" type="url" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="https://…"></label>
+      <label style="margin-top:12px">存取金鑰<input id="pcKey" type="password" autocomplete="off" autocapitalize="off"></label>
+      <div class="btnrow"><button id="pcTest" class="btn small" type="button">測試連線</button></div>
+      <p id="pcStatus" class="hint"></p>
+    </details>
   </section>
 
   <!-- 2. video -->
@@ -84,6 +93,7 @@
   <section id="result" hidden>
     <div class="card">
       <h2>3. 分析結果</h2>
+      <p id="mode" class="hint"></p>
       <div id="score"></div>
       <div class="stage" id="stage">
         <video id="video" playsinline muted preload="auto"></video>

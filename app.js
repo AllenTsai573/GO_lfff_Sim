@@ -15,7 +15,7 @@ const BONES = [["ls", "rs"], ["lh", "rh"], ["ls", "lh"], ["rs", "rh"], ["ls", "l
 const CLUBS = [["driver", "一號木桿", 10.5], ["3w", "3 號木桿", 15], ["5w", "5 號木桿", 18], ["hybrid", "混合桿", 22],
   ["4i", "4 號鐵", 21], ["5i", "5 號鐵", 24], ["6i", "6 號鐵", 27], ["7i", "7 號鐵", 31], ["8i", "8 號鐵", 35],
   ["9i", "9 號鐵", 39], ["pw", "PW", 44], ["aw", "AW / GW", 50], ["sw", "SW", 56]];
-const FIELDS = ["view", "hand", "club", "loft", "height", "player", "gstHead", "gstBall", "gstDist", "gstMeet"];
+const FIELDS = ["view", "hand", "club", "loft", "height", "player", "gstHead", "gstBall", "gstDist", "gstMeet", "pcUrl", "pcKey"];
 
 $("club").innerHTML = CLUBS.map(([v, n]) => `<option value="${v}">${n}</option>`).join("");
 $("club").value = "7i";
@@ -31,10 +31,11 @@ for (const f of FIELDS) $(f).addEventListener("change", save);
 
 // ---------------------------------------------------------------- video pick
 const video = $("video");
-let fileUrl = null;
-function setVideo(url, name) {
+let fileUrl = null, fileBlob = null;
+function setVideo(url, name, blob = null) {
   if (fileUrl) URL.revokeObjectURL(fileUrl);
   fileUrl = url;
+  fileBlob = blob;
   video.src = url;
   video.load();
   $("fileName").textContent = name ? `已選擇：${name}` : "";
@@ -44,7 +45,7 @@ function setVideo(url, name) {
 for (const id of ["fileCam", "fileLib"]) {
   $(id).addEventListener("change", (e) => {
     const f = e.target.files[0];
-    if (f) setVideo(URL.createObjectURL(f), f.name);
+    if (f) setVideo(URL.createObjectURL(f), f.name, f);
   });
 }
 const demo = new URLSearchParams(location.search).get("demo");   // local testing only
@@ -95,6 +96,40 @@ async function analyzeVideo() {
   }
   tsBase += dur * 1000 + 1000;
   return { samples, W, H, dur, step };
+}
+
+// ---------------------------------------------------------------- PC-side analysis (hybrid mode)
+const pcBase = () => $("pcUrl").value.trim().replace(/\/+$/, "");
+async function pcHealth() {
+  const r = await fetch(`${pcBase()}/health`, { headers: { "X-Key": $("pcKey").value.trim() } });
+  if (r.status === 401) throw new Error("金鑰不正確");
+  if (!r.ok) throw new Error(`電腦回應 ${r.status}`);
+}
+$("pcTest").addEventListener("click", async () => {
+  $("pcStatus").textContent = "連線中…";
+  try { await pcHealth(); $("pcStatus").textContent = "已連上電腦。"; }
+  catch (e) { $("pcStatus").textContent = `連不上：${e.message === "Failed to fetch" ? "電腦沒開或網址不對" : e.message}`; }
+});
+async function analyzeOnPc() {
+  progress(0, "連線到電腦…");
+  try { await pcHealth(); } catch (e) { throw new Error(e.message === "Failed to fetch" ? "連不上電腦" : e.message); }
+  const blob = fileBlob || await (await fetch(video.currentSrc)).blob();
+  if (video.readyState < 1) await once(video, "loadedmetadata");
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", `${pcBase()}/analyze`);
+    x.setRequestHeader("X-Key", $("pcKey").value.trim());
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.responseType = "json";
+    x.upload.onprogress = (e) => progress((e.loaded / e.total) * 0.6, `上傳到電腦 ${Math.round((e.loaded / e.total) * 100)}%`);
+    x.upload.onload = () => progress(0.7, "電腦分析中…");
+    x.onload = () => (x.status === 200 && x.response && x.response.samples
+      ? resolve(x.response) : reject(new Error((x.response && x.response.error) || `電腦回應 ${x.status}`)));
+    x.onerror = () => reject(new Error("連不上電腦"));
+    x.timeout = 180000;
+    x.ontimeout = () => reject(new Error("電腦分析逾時"));
+    x.send(blob);
+  });
 }
 
 // ---------------------------------------------------------------- geometry
@@ -321,7 +356,18 @@ $("go").addEventListener("click", async () => {
   const form = formData();
   $("error").hidden = true; $("progress").hidden = false; $("go").disabled = true;
   try {
-    data = await analyzeVideo();
+    let mode = "在這支手機上分析";
+    if (pcBase()) {
+      try {
+        data = await analyzeOnPc();
+        mode = `由電腦分析（${data.samples.length} 格，${data.seconds} 秒）`;
+      } catch (e) {
+        console.warn("PC analysis failed, falling back", e);
+        mode = `電腦分析失敗（${e.message}），已改用手機分析`;
+        data = await analyzeVideo();
+      }
+    } else data = await analyzeVideo();
+    $("mode").textContent = mode;
     window.__data = data;
     metrics = measure(data, form);
     window.__swing = { metrics, frames: Object.fromEntries(Object.entries(metrics.idx).map(([k, i]) => [k, data.samples[i].t])) };
