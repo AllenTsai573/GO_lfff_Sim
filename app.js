@@ -31,6 +31,7 @@ for (const f of FIELDS) $(f).addEventListener("change", save);
 
 // ---------------------------------------------------------------- video pick
 const video = $("video");
+let queue = [], batchTag = "";                         // several videos picked at once
 let fileUrl = null, fileBlob = null, currentId = null;   // currentId: this swing's id in the PC library
 function setVideo(url, name, blob = null) {
   currentId = null;
@@ -45,8 +46,12 @@ function setVideo(url, name, blob = null) {
 }
 for (const id of ["fileCam", "fileLib"]) {
   $(id).addEventListener("change", (e) => {
-    const f = e.target.files[0];
-    if (f) setVideo(URL.createObjectURL(f), f.name, f);
+    const fs = [...e.target.files];
+    if (!fs.length) return;
+    setVideo(URL.createObjectURL(fs[0]), fs[0].name, fs[0]);
+    queue = fs.length > 1 ? fs : [];
+    if (queue.length) $("fileName").textContent = `已選擇 ${fs.length} 支影片，會一支一支傳到電腦分析。`;
+    e.target.value = "";
   });
 }
 const demo = new URLSearchParams(location.search).get("demo");   // local testing only
@@ -71,7 +76,7 @@ async function seek(t) {
 }
 function progress(frac, text) {
   $("barFill").style.width = `${Math.round(frac * 100)}%`;
-  $("progText").textContent = text;
+  $("progText").textContent = batchTag + text;
 }
 
 async function analyzeVideo() {
@@ -124,7 +129,11 @@ async function analyzeOnPc() {
   progress(0, "連線到電腦…");
   try { await pcHealth(); } catch (e) { throw new Error(e.message === "Failed to fetch" ? "連不上電腦" : e.message); }
   const blob = fileBlob || await (await fetch(video.currentSrc)).blob();
-  if (video.readyState < 1) await once(video, "loadedmetadata");
+  if (video.readyState < 1) {                // a file the phone cannot open must not hang the queue
+    const ok = await Promise.race([once(video, "loadedmetadata").then(() => true), once(video, "error").then(() => false),
+      new Promise((r) => setTimeout(() => r(true), 8000))]);
+    if (!ok) throw new Error("這個檔案不是可以播放的影片");
+  }
   try {
     progress(0.05, "檢查是否分析過…");
     const hit = await (await pcFetch(`/item/${await fingerprint(blob)}`)).json();
@@ -600,8 +609,44 @@ $("play").addEventListener("click", () => playSwing(1));
 $("slow").addEventListener("click", () => playSwing(0.25));
 
 // ---------------------------------------------------------------- run
+// several videos: one after another on the PC, each saved to the history. The GST-8 numbers on the form belong
+// to one shot, so they are left out here.
+async function runBatch() {
+  const files = queue, form = { ...formData(), gstHead: "", gstBall: "", gstDist: "", gstMeet: "" };
+  $("error").hidden = true;
+  if (!pcBase()) { $("error").textContent = "一次分析多支影片需要電腦分析，請先填「電腦分析」的網址和金鑰。"; $("error").hidden = false; return; }
+  $("progress").hidden = false; $("go").disabled = true;
+  const failed = [];
+  let done = 0;
+  for (let i = 0; i < files.length; i++) {
+    batchTag = `第 ${i + 1}/${files.length} 支：`;
+    let got = null;
+    try {
+      setVideo(URL.createObjectURL(files[i]), files[i].name, files[i]);
+      $("go").disabled = true;
+      got = data = await analyzeOnPc();
+      currentId = data.id || null;
+      const mode = (data.cached ? "之前分析過，讀取電腦上的紀錄" : `由電腦分析（${data.samples.length} 格）`) + `，批次第 ${i + 1}/${files.length} 支`;
+      const kept = data.cached && data.meta && data.meta.form && data.meta.summary;   // keep notes it already has
+      const summary = show(kept ? data.meta.form : form, mode);
+      if (!kept) await saveMeta(form, summary);
+      done++;
+    } catch (e) {
+      console.warn("batch item failed", files[i].name, e);
+      if (got && got.id && !got.cached) pcFetch(`/item/${got.id}`, { method: "DELETE" }).catch(() => {});   // no swing in it: do not keep
+      failed.push(`${files[i].name}（${e.message || e}）`);
+      if (/連不上電腦|金鑰/.test(e.message || "")) break;          // no point trying the rest
+    }
+  }
+  batchTag = ""; queue = [];
+  $("progress").hidden = true; $("go").disabled = false;
+  $("fileName").textContent = `批次完成：${done} 支成功` + (failed.length ? `，${files.length - done} 支沒完成。` : "，都在下面的歷史紀錄裡。");
+  if (failed.length) { $("error").textContent = "沒完成的影片：" + failed.join("；"); $("error").hidden = false; }
+  loadHistory();
+}
 $("go").addEventListener("click", async () => {
   if (currentId && !fileBlob) { $("redo").click(); return; }     // a swing opened from history
+  if (queue.length) { runBatch(); return; }
   const form = formData();
   $("error").hidden = true; $("progress").hidden = false; $("go").disabled = true;
   try {
