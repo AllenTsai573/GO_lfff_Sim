@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101116">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="揮桿分析">
+<link rel="manifest" href="manifest.json">
+<title>揮桿分析</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>揮桿分析</h1>
+  <p class="sub">影片只在這支手機上分析，不會上傳。</p>
+</header>
+
+<main>
+  <!-- 1. setup -->
+  <section id="setup" class="card">
+    <h2>1. 這次揮桿的資料</h2>
+    <div class="grid2">
+      <label>拍攝角度 <span class="req">必填</span>
+        <select id="view">
+          <option value="dtl">後方（目標線後方）</option>
+          <option value="face">正面</option>
+        </select>
+      </label>
+      <label>慣用手 <span class="req">必填</span>
+        <select id="hand">
+          <option value="right">右手</option>
+          <option value="left">左手</option>
+        </select>
+      </label>
+      <label>球桿 <span class="req">必填</span>
+        <select id="club"></select>
+      </label>
+      <label>桿面角度（度）
+        <input id="loft" type="number" inputmode="decimal" step="0.5" placeholder="依球桿自動帶入">
+      </label>
+      <label>身高（公分）
+        <input id="height" type="number" inputmode="decimal" placeholder="例：172">
+      </label>
+      <label>球員姓名
+        <input id="player" type="text" placeholder="選填">
+      </label>
+    </div>
+
+    <details id="gst">
+      <summary>GST-8 測速器數據（選填）</summary>
+      <div class="grid2">
+        <label>桿頭速度（m/s）<input id="gstHead" type="number" inputmode="decimal" step="0.1"></label>
+        <label>球速（m/s）<input id="gstBall" type="number" inputmode="decimal" step="0.1"></label>
+        <label>推定飛行距離（yd）<input id="gstDist" type="number" inputmode="decimal" step="1"></label>
+        <label>擊球效率<input id="gstMeet" type="number" inputmode="decimal" step="0.01" placeholder="例：1.35"></label>
+      </div>
+    </details>
+  </section>
+
+  <!-- 2. video -->
+  <section id="pick" class="card">
+    <h2>2. 揮桿影片</h2>
+    <p class="hint">建議：手機固定在腳架上、全身入鏡、60 fps 以上、一支影片只拍一次揮桿。</p>
+    <div class="btnrow">
+      <label class="btn primary">錄影
+        <input id="fileCam" type="file" accept="video/*" capture="environment" hidden>
+      </label>
+      <label class="btn">從相簿選
+        <input id="fileLib" type="file" accept="video/*" hidden>
+      </label>
+    </div>
+    <p id="fileName" class="hint"></p>
+    <button id="go" class="btn primary wide" disabled>開始分析</button>
+    <div id="progress" hidden>
+      <div class="bar"><div id="barFill"></div></div>
+      <p id="progText" class="hint"></p>
+    </div>
+    <p id="error" class="error" hidden></p>
+  </section>
+
+  <!-- 3. result -->
+  <section id="result" hidden>
+    <div class="card">
+      <h2>3. 分析結果</h2>
+      <div id="score"></div>
+      <div class="stage" id="stage">
+        <video id="video" playsinline muted preload="auto"></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <div class="btnrow keys">
+        <button class="btn small" data-key="address">準備</button>
+        <button class="btn small" data-key="top">頂點</button>
+        <button class="btn small" data-key="impact">擊球</button>
+        <button class="btn small" id="play">播放</button>
+        <button class="btn small" id="slow">慢放</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>數據與職業對比</h3>
+      <table id="table"></table>
+      <p class="hint" id="tableNote"></p>
+    </div>
+
+    <div class="card">
+      <h3>優點</h3>
+      <ul id="strong"></ul>
+      <h3>最該修的一件事</h3>
+      <div id="fix"></div>
+    </div>
+
+    <div class="card" id="gstCard" hidden>
+      <h3>GST-8 數據</h3>
+      <table id="gstTable"></table>
+    </div>
+
+    <div class="card">
+      <h3>數據把握度</h3>
+      <ul class="hint">
+        <li>節奏、脊椎角度、膝蓋角度是直接從畫面量的，最可靠。</li>
+        <li>肩轉、髖轉是單一鏡頭的 3D 估算，誤差約 10–15 度。</li>
+        <li>手機若沒有固定，頭部移動的數值會偏大。</li>
+        <li>擊球瞬間是用雙手回到準備位置來判斷，沒有追蹤球與球桿。</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer><p>第一版 · 姿勢分析</p></footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>
