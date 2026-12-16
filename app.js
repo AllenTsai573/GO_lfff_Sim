@@ -15,7 +15,7 @@ const BONES = [["ls", "rs"], ["lh", "rh"], ["ls", "lh"], ["rs", "rh"], ["ls", "l
 const CLUBS = [["driver", "一號木桿", 10.5], ["3w", "3 號木桿", 15], ["5w", "5 號木桿", 18], ["hybrid", "混合桿", 22],
   ["4i", "4 號鐵", 21], ["5i", "5 號鐵", 24], ["6i", "6 號鐵", 27], ["7i", "7 號鐵", 31], ["8i", "8 號鐵", 35],
   ["9i", "9 號鐵", 39], ["pw", "PW", 44], ["aw", "AW / GW", 50], ["sw", "SW", 56]];
-const FIELDS = ["view", "hand", "club", "loft", "height", "player", "sex", "gstHead", "gstBall", "gstDist", "gstMeet", "pcUrl", "pcKey"];
+const FIELDS = ["view", "hand", "club", "loft", "height", "player", "speed", "gstHead", "gstBall", "gstDist", "gstMeet", "pcUrl", "pcKey"];
 
 $("club").innerHTML = CLUBS.map(([v, n]) => `<option value="${v}">${n}</option>`).join("");
 $("club").value = "7i";
@@ -183,7 +183,24 @@ function unwrapDeg(xs) {
 }
 
 // ---------------------------------------------------------------- swing events + metrics
-function measure({ samples: S }, form) {
+// Slow-motion video stretches time: k = how many times slower than real life (iPhone slo-mo plays 120 fps
+// footage 4x slower, 240 fps 8x). "auto" tries each and keeps the one whose downswing lasts about as long as
+// a real one (about 0.28 s; real downswings run 0.2-0.45 s, so the three choices do not overlap much).
+function measure(d, form) {
+  if (form.speed && form.speed !== "auto") return measureAt(d, form, Number(form.speed));
+  let best = null, err = null;
+  for (const k of [1, 4, 8]) {
+    try {
+      const m = measureAt(d, form, k), off = Math.abs(Math.log(m.downswing / 0.28));
+      if (!best || off < best.off) best = { m, off };
+    } catch (e) { err = err || e; }
+  }
+  if (!best) throw err;
+  best.m.speedAuto = true;
+  return best.m;
+}
+function measureAt({ samples: S0 }, form, k) {
+  const S = k === 1 ? S0 : S0.map((s) => ({ ...s, t: s.t / k }));   // back to real-life seconds
   if (S.length < 20) throw new Error("影片裡偵測不到完整的人，請確認全身入鏡。");
   const n = S.length;
   const hs = S.map((s) => mid(s.p.lw, s.p.rw));
@@ -244,7 +261,7 @@ function measure({ samples: S }, form) {
   const xFactor = Math.abs((shSeq[top] - baseTurn(shSeq)) - (hipSeq[top] - baseTurn(hipSeq)));
   const headUp = (i) => (-(rel(S[i]) - nose0) / bodyPx) * 100;    // % of height, + = up
   return {
-    idx: { address: Math.max(0, take - 1), top, impact }, bodyPx,
+    idx: { address: Math.max(0, take - 1), top, impact }, bodyPx, speed: k,
     spineAddr: spine0, spineTop: spineTilt(S[top].p), spineImpact: spineTilt(S[impact].p),
     trailKneeAddr: kneeFlex(addrP, trail), trailKneeTop: kneeFlex(S[top].p, trail),
     leadKneeAddr: kneeFlex(addrP, lead), leadKneeImpact: kneeFlex(S[impact].p, lead),
@@ -345,13 +362,6 @@ function powerRows(m, form) {
 
 // Carry and roll fitted to 58 Trackman shots (4–PW irons, ball speed 38–58 m/s) from this project.
 // carry_yd = 4.25*ballSpeed - 0.60*loft - 35.3 (fit error about 2–3 yd on that data); roll_yd = 32.4 - 0.72*loft
-// Tour averages published by Trackman (PGA Tour / LPGA Tour): carry in yards, and club head speed in m/s where given.
-const TOUR = {
-  m: { name: "男子巡迴賽（PGA）", carry: { driver: 275, "3w": 243, "5w": 230, hybrid: 225, "4i": 203, "5i": 194, "6i": 183, "7i": 172, "8i": 160, "9i": 148, pw: 136 },
-    head: { driver: 50.5, "7i": 40.2, pw: 37.1 } },
-  f: { name: "女子巡迴賽（LPGA）", carry: { driver: 218, "3w": 195, "5w": 185, "4i": 169, "5i": 161, "6i": 152, "7i": 141, "8i": 130, "9i": 119, pw: 107 },
-    head: { driver: 42.0, "7i": 34.0, pw: 31.3 } },
-};
 const SMASH = { "4i": 1.34, "5i": 1.37, "6i": 1.31, "7i": 1.31, "8i": 1.24, "9i": 1.22, pw: 1.17 };
 function distance(form) {
   const head = Number(form.gstHead), gstDist = Number(form.gstDist), meet = Number(form.gstMeet);
@@ -383,12 +393,6 @@ function distance(form) {
   } else if (ball) {
     notes.push("木桿、混合桿與挖起桿還沒有校正資料，暫時只顯示 GST-8 的數字。");
   }
-  const tour = TOUR[form.sex];
-  if (tour && tour.carry[form.club] && (ball || head || gstDist)) {
-    rows.push([`${tour.name}平均 Carry`, `${tour.carry[form.club]} yd`]);
-    if (tour.head[form.club]) rows.push([`${tour.name}平均桿頭速度`, `${tour.head[form.club]} m/s`]);
-    notes.push("巡迴賽平均是 Trackman 公布的數字，給你當對照，不是業餘球友的標準。");
-  }
   return { rows, notes, traj };
 }
 // side view of the predicted flight: carry, highest point, roll
@@ -417,7 +421,7 @@ function render(form) {
   $("score").innerHTML = `<div class="pill g"><b>${cnt.g}</b><span>達標</span></div><div class="pill y"><b>${cnt.y}</b><span>接近</span></div><div class="pill r"><b>${cnt.r}</b><span>待改善</span></div>`;
   $("table").innerHTML = `<tr><th>項目</th><th class="num">你</th><th class="num">職業</th></tr>` +
     rows.map((r) => `<tr><td><span class="dot ${r.c}"></span>${r.name}</td><td class="num">${r.you}</td><td class="num">${r.pro}</td></tr>`).join("");
-  $("tableNote").textContent = form.height ? "" : "沒有填身高，頭部移動以身高的百分比表示。";
+  $("tableNote").textContent = `影片速度：${metrics.speedAuto ? "自動判斷為" : ""}${metrics.speed === 1 ? "正常速度" : `慢動作 ${metrics.speed} 倍`}${metrics.speedAuto ? "（不對的話請在上面手動選）" : ""}。` + (form.height ? "" : " 沒有填身高，頭部移動以身高的百分比表示。");
   const strong = rows.filter((r) => r.c === "g" && GOOD[r.id]).slice(0, 2);
   $("strong").innerHTML = strong.length ? strong.map((r) => `<li>${GOOD[r.id]}</li>`).join("") : "<li>這次沒有達標的項目，先專心修下面那一件事。</li>";
   const bad = FIX_ORDER.map((id) => rows.find((r) => r.id === id)).filter(Boolean);
@@ -613,8 +617,9 @@ document.querySelectorAll("[data-key]").forEach((b) => b.addEventListener("click
 function playSwing(rate) {
   const S = data.samples, end = S[S.length - 1].t;
   video.playbackRate = rate;
-  video.currentTime = Math.max(0, S[metrics.idx.address].t - 0.7);
-  segEnd = Math.min(end, S[metrics.idx.impact].t + 1.6);
+  const k = metrics.speed || 1;                              // slow motion: the same real-life margins take k times longer
+  video.currentTime = Math.max(0, S[metrics.idx.address].t - 0.7 * k);
+  segEnd = Math.min(end, S[metrics.idx.impact].t + 1.6 * k);
   video.play();
 }
 video.addEventListener("timeupdate", () => { if (segEnd && video.currentTime >= segEnd) { video.pause(); segEnd = 0; } });
