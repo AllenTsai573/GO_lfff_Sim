@@ -230,7 +230,8 @@ def track_ball(item_id, impact_t):
 
 
 # ------------------------------------------------------------------ club head
-CLUB_DIFF = int(os.environ.get("SWING_CLUB_DIFF") or 28)   # how different from the empty scene a pixel must be
+BUSY_MAX = float(os.environ.get("SWING_BUSY_MAX") or 0.07)
+CLUB_DIFF = int(os.environ.get("SWING_CLUB_DIFF") or 12)   # how different from the empty scene a pixel must be
 
 
 def _read_span(item_id, t0, t1):
@@ -259,7 +260,7 @@ def track_club(item_id, take_t, impact_t, k=1.0):
     blur) are filled in from the frames around them and marked c=0."""
     d = item_dir(item_id)
     cache = os.path.join(d, "club.json")
-    key = [round(take_t, 2), round(impact_t, 2), k, CLUB_DIFF, 6]
+    key = [round(take_t, 2), round(impact_t, 2), k, CLUB_DIFF, BUSY_MAX, 9]
     old = read_json(cache)
     if old and old.get("key") == key:
         return old
@@ -269,28 +270,40 @@ def track_club(item_id, take_t, impact_t, k=1.0):
     n = len(frames)
     if n < 12:
         return {"found": False, "why": "too few frames"}
-    if n > 260:                                           # long slow-motion clips: every other frame is plenty
-        step = int(np.ceil(n / 260))
+    if n > 150:                                           # long slow-motion clips: fewer frames is plenty
+        step = int(np.ceil(n / 150))
         frames, times = frames[::step], times[::step]
         n = len(frames)
     H, W = frames[0].shape[:2]
-    sel = np.linspace(0, n - 1, min(n, 25)).astype(int)
-    bg = np.median(np.stack([frames[i] for i in sel]), axis=0).astype(np.uint8)
+    tarr = np.array(times)
+
+    def moving(j):
+        """What is moving in frame j: its difference from the median of the frames within about a third of a
+        second either side. A swinging club is in a different place in each of those, so it drops out of the
+        median and stands out; the body, the mat and a club held still at address stay in it and cancel."""
+        near = np.unique([int(np.abs(tarr - (times[j] + o * k)).argmin()) for o in np.linspace(-0.35, 0.35, 9)])
+        bg = np.median(np.stack([frames[i] for i in near]), axis=0).astype(np.uint8)
+        return cv2.GaussianBlur(cv2.absdiff(frames[j], bg).max(axis=2), (5, 5), 0)
+
     body_h = np.percentile([abs((s["p"]["la"][1] + s["p"]["ra"][1]) / 2 - s["p"]["nose"][1]) for s in PS], 90) / 0.93
+    if body_h < 0.3 * H:
+        return {"found": False, "why": "player too small in the picture"}
     ANG = np.deg2rad(np.arange(0, 360, 1.5))
     rr = np.arange(int(0.05 * body_h), int(0.85 * body_h))
+    busy = np.zeros(n)                                   # share of the picture that is changing: high = camera moving
     G = max(4, int(0.06 * body_h))
     hands, hits, ends = [], np.zeros((n, len(ANG))), np.zeros((n, len(ANG)), int)
     for j in range(n):
         p = pose_at(times[j])
         hx, hy = (p["lw"][0] + p["rw"][0]) / 2, (p["lw"][1] + p["rw"][1]) / 2
         hands.append((hx, hy))
-        diff = cv2.GaussianBlur(cv2.absdiff(frames[j], bg).max(axis=2), (5, 5), 0)
+        diff = moving(j)
         bm = _body_mask(p, W, H)
+        busy[j] = float(((diff > CLUB_DIFF) & (bm == 0)).mean())
         cv2.circle(bm, (int(hx), int(hy)), int(45 * H / 1280), 0, -1)      # the shaft starts at the hands
         xs = (hx + np.outer(np.cos(ANG), rr)).astype(int)
         ys = (hy + np.outer(np.sin(ANG), rr)).astype(int)
-        ok = (xs >= 0) & (xs < W) & (ys >= 0) & (ys < H)
+        ok = (xs >= 4) & (xs < W - 4) & (ys >= 4) & (ys < H - 4)
         xs, ys = np.clip(xs, 0, W - 1), np.clip(ys, 0, H - 1)
         hit = ok & (diff[ys, xs] > CLUB_DIFF) & (bm[ys, xs] == 0)
         seen = ok & (bm[ys, xs] == 0)                     # behind the body: unknown, neither hit nor gap
@@ -310,6 +323,11 @@ def track_club(item_id, take_t, impact_t, k=1.0):
             if len(on):
                 hits[j, a] = len(on)
                 ends[j, a] = idx[on[-1]]
+    if os.environ.get("SWING_DEBUG"):
+        print("busy median %.3f  90th %.3f" % (np.median(busy), np.percentile(busy, 90)))
+    if np.median(busy) > BUSY_MAX:
+        return {"found": False, "why": "camera is moving"}
+    hits[busy > 1.5 * BUSY_MAX] = 0                                # a frame where everything moves tells us nothing
     # one direction per frame, moving smoothly (best path through the frames)
     A = len(ANG)
     ia = np.arange(A)
@@ -328,8 +346,11 @@ def track_club(item_id, take_t, impact_t, k=1.0):
     path = np.array(path[::-1])
     jj = np.arange(n)
     ang, rad, hh = ANG[path], rr[ends[jj, path]].astype(float), hits[jj, path]
-    L = np.median(rad[:max(3, n // 12)])                 # club length on screen, from the address frames
     cover = hh / (ends[jj, path] + 1.0)                  # how much of the line from the hands to the head is lit
+    good = rad[(cover > 0.6) & (hh > 0.1 * body_h)]
+    if len(good) < 6:
+        return {"found": False, "why": "club not visible"}
+    L = np.percentile(good, 75)                          # club length on screen
     conf = (cover > 0.55) & (hh >= 0.12 * L) & (rad > 0.25 * L) & (rad < 1.35 * L)
     ci = np.where(conf)[0]
     if len(ci) < 6:

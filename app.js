@@ -501,7 +501,7 @@ async function loadClub() {
     data.club = c;
     note.textContent = c.found
       ? `桿頭軌跡：黃色是上桿、紅色是下桿。看得清楚的畫面佔 ${Math.round(c.seen * 100)}%；球桿被身體擋住或揮太快糊掉的地方留空不畫。`
-      : "這支影片抓不到球桿（需要腳架固定拍攝、球桿和背景有明顯差別）。";
+      : "這支影片沒有畫桿頭軌跡：" + ({ "camera is moving": "鏡頭在移動或畫面晃動，需要腳架固定拍攝。", "player too small in the picture": "人在畫面裡太小，球桿太細看不清楚。" }[c.why] || "球桿和背景分不出來（例如深色桿身對著夜空）。");
   } catch (e) { note.textContent = `桿頭分析失敗：${e.message}`; }
 }
 const SHOW_BALL = false;   // ball flight is switched off for now (the tracking code below is kept)
