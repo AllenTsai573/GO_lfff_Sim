@@ -504,6 +504,7 @@ async function loadClub() {
       : "這支影片沒有畫桿頭軌跡：" + ({ "camera is moving": "鏡頭在移動或畫面晃動，需要腳架固定拍攝。", "player too small in the picture": "人在畫面裡太小，球桿太細看不清楚。" }[c.why] || "球桿和背景分不出來（例如深色桿身對著夜空）。");
   } catch (e) { note.textContent = `桿頭分析失敗：${e.message}`; }
 }
+const SHOW_CLUB = false;   // club head path is switched off too: too many gaps to be useful (code kept)
 const SHOW_BALL = false;   // ball flight is switched off for now (the tracking code below is kept)
 async function loadBall() {
   const note = $("ballNote"), target = data;
@@ -531,7 +532,9 @@ function show(form, mode) {
   exportFile = null; $("export").textContent = "另存慢放影片"; $("exportNote").textContent = "";
   $("mode").textContent = mode;
   const summary = render(form);
-  if (SHOW_BALL) loadBall(); else loadClub();
+  $("ballNote").textContent = "";
+  if (SHOW_BALL) loadBall();
+  if (SHOW_CLUB) loadClub();
   video.currentTime = data.samples[metrics.idx.top].t;
   $("result").scrollIntoView({ behavior: "smooth" });
   return summary;
@@ -688,7 +691,7 @@ $("export").addEventListener("click", async () => {
   try {
     const clubName = (CLUBS.find((c) => c[0] === form.club) || [])[1] || "";
     const r = await pcFetch(`/render/${currentId}`, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ take: S[ix.address].t, top: S[ix.top].t, impact: S[ix.impact].t, speed: metrics.speed || 1,
+      body: JSON.stringify({ take: S[ix.address].t, top: S[ix.top].t, impact: S[ix.impact].t, speed: metrics.speed || 1, club: SHOW_CLUB,
         title: `${clubName} · ${form.view === "face" ? "正面" : "後方"}視角`,
         rows: buildRows(metrics, form).slice(0, 12).map((x) => ({ name: x.name, you: x.you, c: x.c })) }) });
     exportFile = new File([await r.blob()], `swing_${currentId.slice(0, 6)}.mp4`, { type: "video/mp4" });

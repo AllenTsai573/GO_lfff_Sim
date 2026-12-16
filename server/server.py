@@ -440,7 +440,8 @@ def render_video(item_id, opt):
         pd.text((56, y), str(r.get("name", ""))[:9], font=F[22], fill=(200, 200, 205))
         pd.text((OW - VW - 20, y + 30), str(r.get("you", ""))[:14], font=F[30], fill=WHITE, anchor="ra")
         y += 78
-    pd.text((24, OH - 196), "桿頭：黃=上桿  紅=下桿", font=F[22], fill=GREY)
+    if cpts:
+        pd.text((24, OH - 196), "桿頭：黃=上桿  紅=下桿", font=F[22], fill=GREY)
     pd.text((24, OH - 150), "慢動作播放" if stretch > 1 else "原速（影片本身是慢動作）", font=F[22], fill=GREY)
     pd.text((24, OH - 104), "揮桿進度", font=F[22], fill=GREY)
     panel = cv2.cvtColor(np.array(panel), cv2.COLOR_RGB2BGR)
