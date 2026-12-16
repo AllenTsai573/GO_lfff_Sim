@@ -489,7 +489,22 @@ function predictFlight(b) {
     at: (t) => { const y = yInf + (last.y - yInf) * Math.exp(-k * (t - last.t)); return [last.x + slope * (y - last.y), y]; },
   };
 }
-// ball + flight path: found on the PC (needs the stored video), drawn by drawOverlay
+// club head path: found on the PC (needs the stored video and a camera that stands still), drawn by drawOverlay
+async function loadClub() {
+  const note = $("ballNote"), target = data, S = data.samples, ix = metrics.idx;
+  note.textContent = "";
+  if (!currentId) { note.textContent = "桿頭軌跡需要電腦分析，這次是手機分析所以沒有。"; return; }
+  try {
+    const c = await (await pcFetch(`/club/${currentId}`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ take: S[ix.address].t, impact: S[ix.impact].t, speed: metrics.speed || 1 }) })).json();
+    if (target !== data) return;
+    data.club = c;
+    note.textContent = c.found
+      ? `桿頭軌跡：黃色是上桿、紅色是下桿。看得清楚的畫面佔 ${Math.round(c.seen * 100)}%；球桿被身體擋住或揮太快糊掉的地方留空不畫。`
+      : "這支影片抓不到球桿（需要腳架固定拍攝、球桿和背景有明顯差別）。";
+  } catch (e) { note.textContent = `桿頭分析失敗：${e.message}`; }
+}
+const SHOW_BALL = false;   // ball flight is switched off for now (the tracking code below is kept)
 async function loadBall() {
   const note = $("ballNote"), target = data;
   note.textContent = "";
@@ -513,9 +528,10 @@ async function loadBall() {
 function show(form, mode) {
   metrics = measure(data, form);
   window.__swing = { metrics };
+  exportFile = null; $("export").textContent = "另存慢放影片"; $("exportNote").textContent = "";
   $("mode").textContent = mode;
   const summary = render(form);
-  loadBall();
+  if (SHOW_BALL) loadBall(); else loadClub();
   video.currentTime = data.samples[metrics.idx.top].t;
   $("result").scrollIntoView({ behavior: "smooth" });
   return summary;
@@ -571,7 +587,34 @@ function drawOverlay() {
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (S[m].t <= t) lo = m; else hi = m; }
   const s = Math.abs(S[lo].t - t) <= Math.abs(S[hi].t - t) ? S[lo] : S[hi];
   const u = data.W / 720;
-  const b = data.ball;
+  const club = data.club;
+  if (club && club.found) {
+    const topT = S[metrics.idx.top].t, P = club.pts;
+    ctx.lineJoin = "round"; ctx.lineCap = "round";
+    let run = [], runSeg = 0, runDown = false;
+    const flush = () => {
+      if (run.length > 1) {
+        for (const [w, col] of [[9 * u, "#000"], [5 * u, runDown ? "#ff4646" : "#ffe600"]]) {
+          ctx.strokeStyle = col; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(run[0].x, run[0].y);
+          for (const q of run) ctx.lineTo(q.x, q.y);
+          ctx.stroke();
+        }
+      }
+    };
+    for (const q of P) {
+      if (q.t > t + 0.02) break;
+      const down = q.t > topT;
+      if (!q.c || q.c !== runSeg || down !== runDown) { flush(); run = down !== runDown && q.c === runSeg && run.length ? [run[run.length - 1]] : []; runSeg = q.c; runDown = down; }
+      if (q.c) run.push(q);
+    }
+    flush();
+    if (P.length && t >= P[0].t && t <= P[P.length - 1].t) {
+      let near = P[0];
+      for (const q of P) if (Math.abs(q.t - t) < Math.abs(near.t - t)) near = q;
+      if (near.c) { ctx.fillStyle = "#fff"; ctx.strokeStyle = "#000"; ctx.lineWidth = 2 * u; ctx.beginPath(); ctx.arc(near.x, near.y, 9 * u, 0, 7); ctx.fill(); ctx.stroke(); }
+    }
+  }
+  const b = SHOW_BALL && data.ball;
   if (b && b.found) {
     ctx.strokeStyle = "#ff5aff"; ctx.lineWidth = 4 * u; ctx.lineJoin = "round";
     if (t <= b.lostT + 0.02) { ctx.beginPath(); ctx.arc(b.ball[0], b.ball[1], 16 * u, 0, 7); ctx.stroke(); }
@@ -626,6 +669,34 @@ video.addEventListener("timeupdate", () => { if (segEnd && video.currentTime >= 
 $("play").addEventListener("click", () => playSwing(1));
 $("slow").addEventListener("click", () => playSwing(0.25));
 
+// slow-motion video with skeleton, club path and the numbers, made on the PC. iPhone only lets a page hand over
+// a file right after a tap, so making it and saving it are two taps on the same button.
+let exportFile = null;
+$("export").addEventListener("click", async () => {
+  const btn = $("export"), note = $("exportNote");
+  if (exportFile) {
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [exportFile] })) { await navigator.share({ files: [exportFile] }); return; }
+    } catch (e) { if (e.name === "AbortError") return; }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(exportFile); a.download = exportFile.name; a.click();
+    return;
+  }
+  if (!currentId) return;
+  const form = formData(), S = data.samples, ix = metrics.idx;
+  btn.disabled = true; note.textContent = "電腦製作影片中，大約 10–30 秒…";
+  try {
+    const clubName = (CLUBS.find((c) => c[0] === form.club) || [])[1] || "";
+    const r = await pcFetch(`/render/${currentId}`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ take: S[ix.address].t, top: S[ix.top].t, impact: S[ix.impact].t, speed: metrics.speed || 1,
+        title: `${clubName} · ${form.view === "face" ? "正面" : "後方"}視角`,
+        rows: buildRows(metrics, form).slice(0, 12).map((x) => ({ name: x.name, you: x.you, c: x.c })) }) });
+    exportFile = new File([await r.blob()], `swing_${currentId.slice(0, 6)}.mp4`, { type: "video/mp4" });
+    btn.textContent = "儲存／分享影片";
+    note.textContent = `影片做好了（${(exportFile.size / 1e6).toFixed(1)} MB）。再按一次按鈕，選「儲存影片」就會進相簿。`;
+  } catch (e) { note.textContent = `影片製作失敗：${e.message}`; }
+  btn.disabled = false;
+});
 // ---------------------------------------------------------------- run
 // several videos: one after another on the PC, each saved to the history. The GST-8 numbers on the form belong
 // to one shot, so they are left out here.

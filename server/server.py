@@ -229,6 +229,271 @@ def track_ball(item_id, impact_t):
     return out
 
 
+# ------------------------------------------------------------------ club head
+CLUB_DIFF = int(os.environ.get("SWING_CLUB_DIFF") or 28)   # how different from the empty scene a pixel must be
+
+
+def _read_span(item_id, t0, t1):
+    cap = cv2.VideoCapture(os.path.join(item_dir(item_id), "video.mp4"))
+    frames, times = [], []
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+        if t > t1:
+            break
+        if t >= t0:
+            frames.append(fr)
+            times.append(t)
+    cap.release()
+    return frames, times
+
+
+def track_club(item_id, take_t, impact_t, k=1.0):
+    """Club head from takeaway to just after impact. Needs a camera that stands still.
+    The club is what moves but is not the body: subtract the median picture of the swing (the club is in a
+    different place in every frame, so it drops out of the median), then from the hands look along every
+    direction for the longest streak of changed pixels. That is the shaft; its far end is the head.
+    Frames where the shaft cannot be seen (in front of the body, pointing at the camera at the top, motion
+    blur) are filled in from the frames around them and marked c=0."""
+    d = item_dir(item_id)
+    cache = os.path.join(d, "club.json")
+    key = [round(take_t, 2), round(impact_t, 2), k, CLUB_DIFF, 6]
+    old = read_json(cache)
+    if old and old.get("key") == key:
+        return old
+    PS = read_json(os.path.join(d, "pose.json"))["samples"]
+    pose_at = lambda t: min(PS, key=lambda s: abs(s["t"] - t))["p"]
+    frames, times = _read_span(item_id, take_t - 0.25 * k, impact_t + 0.3 * k)
+    n = len(frames)
+    if n < 12:
+        return {"found": False, "why": "too few frames"}
+    if n > 260:                                           # long slow-motion clips: every other frame is plenty
+        step = int(np.ceil(n / 260))
+        frames, times = frames[::step], times[::step]
+        n = len(frames)
+    H, W = frames[0].shape[:2]
+    sel = np.linspace(0, n - 1, min(n, 25)).astype(int)
+    bg = np.median(np.stack([frames[i] for i in sel]), axis=0).astype(np.uint8)
+    body_h = np.percentile([abs((s["p"]["la"][1] + s["p"]["ra"][1]) / 2 - s["p"]["nose"][1]) for s in PS], 90) / 0.93
+    ANG = np.deg2rad(np.arange(0, 360, 1.5))
+    rr = np.arange(int(0.05 * body_h), int(0.85 * body_h))
+    G = max(4, int(0.06 * body_h))
+    hands, hits, ends = [], np.zeros((n, len(ANG))), np.zeros((n, len(ANG)), int)
+    for j in range(n):
+        p = pose_at(times[j])
+        hx, hy = (p["lw"][0] + p["rw"][0]) / 2, (p["lw"][1] + p["rw"][1]) / 2
+        hands.append((hx, hy))
+        diff = cv2.GaussianBlur(cv2.absdiff(frames[j], bg).max(axis=2), (5, 5), 0)
+        bm = _body_mask(p, W, H)
+        cv2.circle(bm, (int(hx), int(hy)), int(45 * H / 1280), 0, -1)      # the shaft starts at the hands
+        xs = (hx + np.outer(np.cos(ANG), rr)).astype(int)
+        ys = (hy + np.outer(np.sin(ANG), rr)).astype(int)
+        ok = (xs >= 0) & (xs < W) & (ys >= 0) & (ys < H)
+        xs, ys = np.clip(xs, 0, W - 1), np.clip(ys, 0, H - 1)
+        hit = ok & (diff[ys, xs] > CLUB_DIFF) & (bm[ys, xs] == 0)
+        seen = ok & (bm[ys, xs] == 0)                     # behind the body: unknown, neither hit nor gap
+        for a in range(len(ANG)):
+            idx = np.where(seen[a])[0]
+            v = hit[a][idx]
+            if not len(v):
+                continue
+            miss = np.cumsum(~v)
+            cut = len(v)
+            if len(v) > G:
+                run = miss[G:] - miss[:-G]
+                w = np.where(run == G)[0]
+                if len(w):
+                    cut = w[0] + 1
+            on = np.where(v[:cut])[0]
+            if len(on):
+                hits[j, a] = len(on)
+                ends[j, a] = idx[on[-1]]
+    # one direction per frame, moving smoothly (best path through the frames)
+    A = len(ANG)
+    ia = np.arange(A)
+    dist = np.abs(ia[:, None] - ia[None, :])
+    dist = np.minimum(dist, A - dist) * 1.5
+    dp, bk = np.zeros_like(hits), np.zeros(hits.shape, int)
+    dp[0] = hits[0]
+    for j in range(1, n):
+        pen = np.maximum(0, dist - 2500 / k * (times[j] - times[j - 1])) * 0.6
+        tot = dp[j - 1][None, :] - pen
+        bk[j] = tot.argmax(axis=1)
+        dp[j] = hits[j] + tot.max(axis=1)
+    path = [int(dp[-1].argmax())]
+    for j in range(n - 1, 0, -1):
+        path.append(int(bk[j][path[-1]]))
+    path = np.array(path[::-1])
+    jj = np.arange(n)
+    ang, rad, hh = ANG[path], rr[ends[jj, path]].astype(float), hits[jj, path]
+    L = np.median(rad[:max(3, n // 12)])                 # club length on screen, from the address frames
+    cover = hh / (ends[jj, path] + 1.0)                  # how much of the line from the hands to the head is lit
+    conf = (cover > 0.55) & (hh >= 0.12 * L) & (rad > 0.25 * L) & (rad < 1.35 * L)
+    ci = np.where(conf)[0]
+    if len(ci) < 6:
+        return {"found": False, "why": "club not visible"}
+    # short gaps are filled in between the frames on either side; long ones are left open (c=0, not drawn):
+    # a guess across the top of the swing or through the blur of the downswing would just be a wrong line
+    seg = np.zeros(n, int)                               # 0 = not known; otherwise the number of the stretch it is in
+    s_id = 1
+    turn = lambda a, b: abs((b - a + np.pi) % (2 * np.pi) - np.pi)
+    for m in range(len(ci)):
+        # joined to the frame before only if that is close in time and the club has not swung far in between
+        joined = m and ci[m] - ci[m - 1] <= 4 and turn(ang[ci[m - 1]], ang[ci[m]]) < np.deg2rad(40)
+        if m and not joined:
+            s_id += 1
+        seg[ci[m - 1] if joined else ci[m]:ci[m] + 1] = s_id
+    ua = np.unwrap(ang[ci])
+    ang_i, rad_i = np.interp(jj, ci, ua), np.interp(jj, ci, rad[ci])
+    rad_i = np.array([np.median(rad_i[max(0, j - 2):j + 3]) for j in range(n)])
+    hx, hy = np.array([h[0] for h in hands]), np.array([h[1] for h in hands])
+    px, py = hx + np.cos(ang_i) * rad_i, hy + np.sin(ang_i) * rad_i
+    for sid in range(1, s_id + 1):                       # smooth each stretch on its own: takes out the jitter
+        w = np.where(seg == sid)[0]
+        if len(w) >= 3:
+            for arr in (px, py):
+                v = arr[w].copy()
+                arr[w] = [v[max(0, q - 2):q + 3].mean() for q in range(len(w))]
+    out = {"found": True, "key": key, "W": W, "H": H, "pts": [
+        {"t": round(times[j], 4), "x": round(float(px[j]), 1), "y": round(float(py[j]), 1),
+         "hx": round(float(hx[j]), 1), "hy": round(float(hy[j]), 1), "c": int(seg[j])} for j in range(n)],
+        "seen": round(float((seg > 0).mean()), 2)}
+    write_json(cache, out)
+    return out
+
+
+# ------------------------------------------------------------------ slow-motion video with the skeleton
+BONES = [("ls", "rs"), ("lh", "rh"), ("ls", "lh"), ("rs", "rh"), ("ls", "le"), ("le", "lw"), ("rs", "re"), ("re", "rw"),
+         ("lh", "lk"), ("lk", "la"), ("rh", "rk"), ("rk", "ra")]
+FONT = "C:/Windows/Fonts/msjhbd.ttc"
+
+
+def render_video(item_id, opt):
+    """1080x1350 MP4: the swing in slow motion with skeleton and club path on the left, numbers on the right.
+    opt: take/top/impact (video seconds), speed (how slow the video already is), rows [{name, you, c}], title."""
+    from PIL import Image, ImageDraw, ImageFont
+    d = item_dir(item_id)
+    PS = read_json(os.path.join(d, "pose.json"))["samples"]
+    take, top, impact, k = float(opt["take"]), float(opt["top"]), float(opt["impact"]), float(opt.get("speed") or 1)
+    rows = (opt.get("rows") or [])[:12]
+    stretch = max(1.0, 4.0 / k)                           # normal video is slowed 4x; slow motion is left as it is
+    t0, t1 = max(0.0, take - 0.7 * k), impact + 1.6 * k
+    club = track_club(item_id, take, impact, k) if opt.get("club", True) else {"found": False}
+    cpts = club.get("pts", []) if club.get("found") else []
+    OW, OH, FPS = 1080, 1350, 30
+    cap = cv2.VideoCapture(os.path.join(d, "video.mp4"))
+    W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    VW = 760
+    sc = min(VW / W, OH / H)
+    ox, oy = int((VW - W * sc) / 2), int((OH - H * sc) / 2)
+    sp = lambda pt: (int(ox + pt[0] * sc), int(oy + pt[1] * sc))
+    F = {s: ImageFont.truetype(FONT, s) for s in (22, 26, 30, 44, 64)}
+    COL = {"g": (60, 220, 110), "y": (255, 200, 0), "r": (255, 80, 80), "n": (130, 130, 140)}
+    GREY, WHITE, ACC = (130, 130, 140), (255, 255, 255), (255, 214, 0)
+    ts = [s["t"] for s in PS]
+
+    def pose_at(t):
+        i = int(np.searchsorted(ts, t))
+        if i <= 0 or i >= len(PS):
+            return PS[min(max(i, 0), len(PS) - 1)]["p"]
+        a, b = PS[i - 1], PS[i]
+        w = (t - a["t"]) / max(b["t"] - a["t"], 1e-6)
+        return {key: [a["p"][key][0] * (1 - w) + b["p"][key][0] * w, a["p"][key][1] * (1 - w) + b["p"][key][1] * w]
+                for key in a["p"]}
+
+    def phase(t):
+        return ("準備" if t < take else "上桿" if t < top else "下桿" if t < impact
+                else "擊球" if t < impact + 0.06 * k else "送桿")
+
+    panel = Image.new("RGB", (OW - VW, OH), (16, 17, 22))  # the part of the panel that never changes
+    pd = ImageDraw.Draw(panel)
+    pd.rectangle([0, 0, 4, OH], fill=ACC)
+    pd.text((24, 26), "GOLF", font=F[64], fill=WHITE)
+    pd.text((24, 104), str(opt.get("title") or "揮桿分析")[:16], font=F[22], fill=GREY)
+    pd.line([24, 218, OW - VW - 24, 218], fill=(50, 52, 60), width=2)
+    y = 240
+    for r in rows:
+        pd.ellipse([24, y + 6, 44, y + 26], fill=COL.get(r.get("c"), COL["n"]))
+        pd.text((56, y), str(r.get("name", ""))[:9], font=F[22], fill=(200, 200, 205))
+        pd.text((OW - VW - 20, y + 30), str(r.get("you", ""))[:14], font=F[30], fill=WHITE, anchor="ra")
+        y += 78
+    pd.text((24, OH - 196), "桿頭：黃=上桿  紅=下桿", font=F[22], fill=GREY)
+    pd.text((24, OH - 150), "慢動作播放" if stretch > 1 else "原速（影片本身是慢動作）", font=F[22], fill=GREY)
+    pd.text((24, OH - 104), "揮桿進度", font=F[22], fill=GREY)
+    panel = cv2.cvtColor(np.array(panel), cv2.COLOR_RGB2BGR)
+    bar = (24, OH - 70, OW - VW - 24)
+
+    raw = os.path.join(d, "export_raw.mp4")
+    vw = cv2.VideoWriter(raw, cv2.VideoWriter_fourcc(*"mp4v"), FPS, (OW, OH))
+    out_n, cur, cur_t = 0, None, None
+    while True:
+        ok, fr = cap.read()
+        t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+        if not ok or t > t1:
+            break
+        if t < t0:
+            continue
+        # show the previous frame until this one is due
+        while cur is not None and t0 + out_n / FPS / stretch < t:
+            vw.write(cur)
+            out_n += 1
+        f = np.zeros((OH, OW, 3), np.uint8)
+        f[oy:oy + int(H * sc), ox:ox + int(W * sc)] = cv2.resize(fr, (int(W * sc), int(H * sc)), interpolation=cv2.INTER_AREA)
+        ov = f.copy()
+        for sid in sorted({c["c"] for c in cpts if c["c"]}):
+            part = [c for c in cpts if c["c"] == sid and c["t"] <= t + 1e-3]
+            # backswing yellow, downswing red; a stretch that runs through the top changes colour there
+            for col, grp in (((0, 230, 255), [c for c in part if c["t"] <= top]),
+                             ((70, 70, 255), [c for c in part if c["t"] >= top - 1e-3] if part and part[-1]["t"] > top else [])):
+                trail = [sp((c["x"], c["y"])) for c in grp]
+                if len(trail) > 1:
+                    cv2.polylines(ov, [np.array(trail, np.int32)], False, (0, 0, 0), 9, cv2.LINE_AA)
+                    cv2.polylines(ov, [np.array(trail, np.int32)], False, col, 5, cv2.LINE_AA)
+        if cpts and cpts[0]["t"] <= t <= cpts[-1]["t"]:
+            c = min(cpts, key=lambda c: abs(c["t"] - t))
+            if c["c"]:
+                cv2.circle(ov, sp((c["x"], c["y"])), 10, (255, 255, 255), -1, cv2.LINE_AA)
+        p = pose_at(t)
+        for a, b in BONES:
+            col = (255, 255, 255) if a[0] != b[0] else ((255, 200, 0) if a[0] == "l" else (0, 140, 255))
+            cv2.line(ov, sp(p[a]), sp(p[b]), col, 5, cv2.LINE_AA)
+        sh = [(p["ls"][0] + p["rs"][0]) / 2, (p["ls"][1] + p["rs"][1]) / 2]
+        hp = [(p["lh"][0] + p["rh"][0]) / 2, (p["lh"][1] + p["rh"][1]) / 2]
+        cv2.line(ov, sp(sh), sp(hp), (255, 255, 255), 3, cv2.LINE_AA)
+        for name, v in p.items():
+            col = (0, 255, 255) if name == "nose" else ((255, 200, 0) if name[0] == "l" else (0, 140, 255))
+            cv2.circle(ov, sp(v), 9, (0, 0, 0), -1, cv2.LINE_AA)
+            cv2.circle(ov, sp(v), 6, col, -1, cv2.LINE_AA)
+        f = cv2.addWeighted(ov, 0.9, f, 0.1, 0)
+        f[:, VW:] = panel
+        img = Image.fromarray(cv2.cvtColor(f[130:210, VW:], cv2.COLOR_BGR2RGB))      # only the strip that changes
+        dd = ImageDraw.Draw(img)
+        dd.text((24, 20), phase(t), font=F[44], fill=ACC)
+        dd.text((OW - VW - 24, 38), f"{(t - take) / k:+.2f} 秒", font=F[26], fill=GREY, anchor="ra")
+        f[130:210, VW:] = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+        x1, by, x2 = VW + bar[0], bar[1], VW + bar[2]
+        cv2.rectangle(f, (x1, by), (x2, by + 10), (60, 52, 50), -1)
+        cv2.rectangle(f, (x1, by), (int(x1 + (x2 - x1) * min(1, (t - t0) / (t1 - t0))), by + 10), (255, 255, 255), -1)
+        for tt, col in ((take, (140, 130, 130)), (top, (0, 214, 255)), (impact, (80, 80, 255))):
+            xx = int(x1 + (x2 - x1) * (tt - t0) / (t1 - t0))
+            cv2.rectangle(f, (xx - 2, by - 8), (xx + 2, by + 18), col, -1)
+        cur = f
+    if cur is not None:
+        for _ in range(FPS // 2):                         # hold the last frame half a second
+            vw.write(cur)
+    vw.release()
+    cap.release()
+    if cur is None:
+        raise RuntimeError("no frames in that part of the video")
+    out = os.path.join(d, "export.mp4")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", raw, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-crf", "20", "-preset", "veryfast", "-movflags", "+faststart", out], check=True, timeout=300)
+    os.remove(raw)
+    return out
+
+
 # ------------------------------------------------------------------ library
 def item_dir(item_id):
     return os.path.join(LIBRARY, item_id)
@@ -404,6 +669,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not m:
                     return self.reply(400, {"error": "impact time missing"})
                 return self.reply(200, track_ball(item_id, float(m.group(1))))
+            if len(parts) == 2 and parts[0] in ("club", "render"):
+                if not os.path.exists(os.path.join(item_dir(item_id), "pose.json")):
+                    return self.reply(404, {"error": "not found"})
+                opt = json.loads(self.body(200_000) or b"{}")
+                if parts[0] == "club":                   # POST /club/<id>  {take, impact, speed}
+                    return self.reply(200, track_club(item_id, float(opt["take"]), float(opt["impact"]),
+                                                      float(opt.get("speed") or 1)))
+                path = render_video(item_id, opt)        # POST /render/<id> -> the MP4 itself
+                self.send_response(200)
+                self.cors()
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(os.path.getsize(path)))
+                self.end_headers()
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
+                return
             if parts != ["analyze"]:
                 return self.reply(404, {"error": "not found"})
             size = int(self.headers.get("Content-Length") or 0)
